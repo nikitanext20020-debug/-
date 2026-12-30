@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=8" />
+  <link rel="stylesheet" href="/static/style.css?v=11" />
 </head>
 <body>
 
@@ -868,6 +868,92 @@
     </div>
 
     <div class="settings-body">
+      <!-- === ПАНЕЛЬ НАСТРОЙКИ НЕЙРОСЕТИ (AI API) === -->
+      <div class="ai-config-card" id="ai-config-card">
+        <div class="ai-config-header">
+          <div>
+            <h3 class="ai-config-title">Нейросеть и API сервис</h3>
+            <p class="muted small" style="margin:4px 0 0">Выберите готовый сервис (OpenAI, OpenRouter, RouterAI, Gemini, DeepSeek и др.) или укажите любой совместимый API URL и модель.</p>
+          </div>
+          <div class="ai-config-actions">
+            <span class="pill" id="ai-active-badge">—</span>
+            <button class="btn btn-ghost btn-sm" id="btn-load-ai-models" type="button">Загрузить модели с API</button>
+            <button class="btn btn-primary btn-sm" id="btn-test-ai-card" type="button">Проверить нейросеть</button>
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="set-ai-provider">Сервис / Провайдер</label>
+            <select id="set-ai-provider" data-setting="ai_provider">
+              <option value="openai">OpenAI (официальный API)</option>
+              <option value="openrouter">OpenRouter (все нейросети)</option>
+              <option value="routerai">RouterAI (РФ агрегатор)</option>
+              <option value="proxyapi">ProxyAPI.ru (OpenAI в РФ)</option>
+              <option value="gemini">Google Gemini (AI Studio)</option>
+              <option value="deepseek">DeepSeek (официальный API)</option>
+              <option value="groq">Groq (сверхбыстрый API)</option>
+              <option value="xai">xAI (Grok)</option>
+              <option value="mistral">Mistral AI</option>
+              <option value="together">Together AI</option>
+              <option value="vsegpt">VseGPT / Polza / РФ-шлюзы</option>
+              <option value="ollama">Ollama / LM Studio (локально)</option>
+              <option value="custom">Свой сервис (Custom OpenAI-compatible URL)</option>
+            </select>
+            <span class="field-hint" id="ai-provider-hint">Выберите провайдера — базовый адрес и подсказки подставятся автоматически.</span>
+          </div>
+
+          <div class="form-row">
+            <label for="set-gemini-base-url">API Base URL (адрес сервиса)</label>
+            <div class="ai-inline-input">
+              <input type="text" id="set-gemini-base-url" data-setting="gemini_base_url" placeholder="https://api.openai.com/v1" autocomplete="off" />
+              <button class="btn btn-ghost btn-sm" id="btn-reset-ai-url" type="button" title="Подставить стандартный URL выбранного провайдера">По умолчанию</button>
+            </div>
+            <span class="field-hint">Базовый адрес OpenAI-совместимого API (запросы идут на <code>.../chat/completions</code>).</span>
+          </div>
+        </div>
+
+        <div class="form-grid-2" style="margin-top:12px">
+          <div class="form-row">
+            <label for="set-gemini-api-key">API ключ (токен)</label>
+            <div class="ai-inline-input">
+              <input type="password" id="set-gemini-api-key" data-setting="gemini_api_key" placeholder="sk-..." autocomplete="new-password" />
+              <button class="btn btn-ghost btn-sm" id="btn-toggle-ai-key" type="button">Показать</button>
+            </div>
+            <span class="field-hint">Ключ запоминается отдельно для каждого провайдера при сохранении.</span>
+          </div>
+
+          <div class="form-row">
+            <label for="set-gemini-model">Модель (можно вписать любую вручную или выбрать)</label>
+            <input type="text" id="set-gemini-model" data-setting="gemini_model" list="ai-models-datalist" placeholder="gpt-4.1-mini / google/gemini-2.5-flash" autocomplete="off" />
+            <datalist id="ai-models-datalist"></datalist>
+            <span class="field-hint">Введите точный ID модели или нажмите чип / загрузите список с сервера.</span>
+          </div>
+        </div>
+
+        <div class="form-row hidden" id="ai-loaded-models-wrap" style="margin-top:10px">
+          <label for="ai-loaded-models-select">Доступные модели с сервера API <span class="muted" id="ai-loaded-models-count"></span></label>
+          <div class="ai-inline-input">
+            <input type="search" id="ai-loaded-models-filter" placeholder="Фильтр по названию модели (например gpt, gemini, claude, deepseek)…" style="max-width:320px" />
+            <select id="ai-loaded-models-select"></select>
+          </div>
+        </div>
+
+        <div class="ai-chips-block">
+          <span class="ai-chips-label">Быстрый выбор модели:</span>
+          <div class="ai-chips" id="ai-preset-chips"></div>
+        </div>
+
+        <div class="ai-test-box">
+          <div class="ai-inline-input">
+            <input type="text" id="ai-test-prompt" placeholder="Тестовый запрос (необязательно): Напиши короткий живой коммент к посту про нейросети" value="Напиши короткий живой коммент (до 8 слов) к посту про ИИ и нейросети" />
+            <button class="btn btn-info btn-sm" id="btn-run-ai-test" type="button">Тест ответа</button>
+          </div>
+          <div id="settings-test-result" class="ai-test-result" role="status" aria-live="polite"></div>
+        </div>
+      </div>
+
+      <h3 class="section-h3">Поиск и фильтрация каналов</h3>
       <div class="form-grid-2">
         <div class="form-row">
           <label for="set-search-interval">Поиск каналов: каждые N циклов</label>
@@ -885,11 +971,6 @@
         <label for="search-keywords">Теги и фразы для поиска каналов</label>
         <textarea id="search-keywords" data-setting="search_keywords" rows="8" placeholder="нейросети&#10;искусственный интеллект&#10;ChatGPT&#10;AI tools"></textarea>
         <span class="field-hint">По одному тегу или фразе на строку (или через запятую). Применяется в следующем цикле поиска без перезапуска аккаунта.</span>
-      </div>
-
-      <div class="form-row" style="margin-top:14px">
-        <label for="set-gemini-model">AI модель</label>
-        <input type="text" id="set-gemini-model" data-setting="gemini_model" placeholder="google/gemini-3-flash-preview" />
       </div>
 
       <div class="form-row">
@@ -950,12 +1031,16 @@
       </div>
 
       <div class="form-row">
-        <label>Режим работы (powerful / neutral / chill)</label>
-        <select data-setting="work_mode">
-          <option value="powerful">powerful</option>
-          <option value="neutral">neutral</option>
-          <option value="chill">chill</option>
-        </select>
+        <label>Общий режим работы (powerful / neutral / chill)</label>
+        <div class="ai-inline-input">
+          <select data-setting="work_mode" id="set-work-mode">
+            <option value="powerful">powerful — Максимум (100% постов, пауза 2–6 сек, Quick Mode вкл, без лимита)</option>
+            <option value="neutral">neutral — Обычный (75% постов, пауза 15–35 сек, до 5 комм. за цикл)</option>
+            <option value="chill">chill — Тихий / Чилл (30% постов, пауза 45–90 сек, без Quick Mode, до 2 за цикл)</option>
+          </select>
+          <button class="btn btn-ghost btn-sm" id="btn-apply-mode-all" type="button" title="Сбросить индивидуальные режимы на карточках аккаунтов и включить общий режим для всех">Применить ко всем аккаунтам</button>
+        </div>
+        <span class="field-hint" id="work-mode-override-hint">Применяется на лету без перезапуска. Если у аккаунта на «Главной» или в «Аккаунтах» выбран свой режим — он имеет приоритет над общим.</span>
       </div>
 
       <div class="form-row">
@@ -985,7 +1070,6 @@
         </div>
       </div>
 
-      <div id="settings-test-result" class="form-row" role="status" aria-live="polite"></div>
     </div>
   </section>
 
@@ -1161,6 +1245,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=8"></script>
+<script src="/static/app.js?v=11"></script>
 </body>
 </html>

@@ -172,6 +172,20 @@ const Accounts = {
     grid.querySelectorAll('[data-proxy-for]').forEach(sel => {
       sel.addEventListener('change', () => this.assignProxy(+sel.dataset.proxyFor, sel.value));
     });
+    grid.querySelectorAll('[data-acc-mode-for]').forEach(sel => {
+      sel.addEventListener('change', async () => {
+        const accId = +sel.dataset.accModeFor;
+        sel.disabled = true;
+        try {
+          await API.patch(`/accounts/${accId}/mode`, { mode: sel.value });
+          toast(`Режим аккаунта: ${sel.value === 'inherit' ? 'общий из настроек' : sel.value}`, 'ok');
+          this.refresh();
+        } catch (e) {
+          toast(e.message, 'error');
+          sel.disabled = false;
+        }
+      });
+    });
   },
   proxyOptions(currentId) {
     const opts = ['<option value="">Без прокси</option>'];
@@ -263,6 +277,15 @@ const Accounts = {
         </div>
         <div class="account-meta">
           <span>Health</span><span>${escape(a.health_status || '—')}</span>
+        </div>
+        <div class="account-proxy">
+          <span class="muted">Режим</span>
+          <select data-acc-mode-for="${a.id}">
+            <option value="inherit" ${(!a.work_mode_override || a.work_mode_override === 'inherit') ? 'selected' : ''}>Общий (из настроек)</option>
+            <option value="powerful" ${a.work_mode_override === 'powerful' ? 'selected' : ''}>powerful (активный)</option>
+            <option value="neutral" ${a.work_mode_override === 'neutral' ? 'selected' : ''}>neutral (обычный)</option>
+            <option value="chill" ${a.work_mode_override === 'chill' ? 'selected' : ''}>chill (тихий 45–90с)</option>
+          </select>
         </div>
         <div class="account-proxy">
           <span class="muted">Прокси</span>
@@ -1526,11 +1549,52 @@ function escape(s) {
     .replace(/"/g, '&quot;');
 }
 
-// ============ SETTINGS ============
+// ============ SETTINGS & AI PROVIDER CONFIG ============
+const DEFAULT_AI_PROVIDERS = [
+  { id: 'openai', name: 'OpenAI (официальный API)', base_url: 'https://api.openai.com/v1', requires_key: true, key_placeholder: 'sk-proj-...', default_model: 'gpt-4.1-mini', models: ['gpt-4.1-mini', 'gpt-4.1', 'gpt-4.1-nano', 'gpt-4o-mini', 'gpt-4o', 'gpt-5-mini', 'gpt-5', 'o4-mini'], hint: 'Прямой API OpenAI (platform.openai.com). Из РФ может требовать прокси/VPN.' },
+  { id: 'openrouter', name: 'OpenRouter (все нейросети)', base_url: 'https://openrouter.ai/api/v1', requires_key: true, key_placeholder: 'sk-or-v1-...', default_model: 'google/gemini-2.5-flash', models: ['google/gemini-2.5-flash', 'google/gemini-2.5-flash-lite', 'openai/gpt-4.1-mini', 'openai/gpt-4o-mini', 'anthropic/claude-3.5-haiku', 'deepseek/deepseek-chat-v3-0324', 'x-ai/grok-3-mini-beta'], hint: 'Единый ключ ко всем моделям (OpenAI, Claude, Gemini, DeepSeek, Grok) на openrouter.ai.' },
+  { id: 'routerai', name: 'RouterAI (РФ агрегатор)', base_url: 'https://routerai.ru/api/v1', requires_key: true, key_placeholder: 'sk-...', default_model: 'google/gemini-3-flash-preview', models: ['google/gemini-3-flash-preview', 'google/gemini-2.5-flash', 'google/gemini-2.5-flash-lite', 'openai/gpt-4.1-mini', 'openai/gpt-4o-mini', 'deepseek/deepseek-chat'], hint: 'Работает из РФ без VPN, оплата в рублях (routerai.ru).' },
+  { id: 'proxyapi', name: 'ProxyAPI.ru (OpenAI в РФ)', base_url: 'https://openai.api.proxyapi.ru/v1', requires_key: true, key_placeholder: 'sk-...', default_model: 'gpt-4.1-mini', models: ['gpt-4.1-mini', 'gpt-4.1', 'gpt-4o-mini', 'gpt-4o', 'o4-mini'], hint: 'Доступ к OpenAI из РФ без VPN (proxyapi.ru).' },
+  { id: 'gemini', name: 'Google Gemini (AI Studio)', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai', requires_key: true, key_placeholder: 'AIzaSy...', default_model: 'gemini-2.5-flash', models: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'], hint: 'Официальный ключ из Google AI Studio (aistudio.google.com).' },
+  { id: 'deepseek', name: 'DeepSeek (официальный API)', base_url: 'https://api.deepseek.com/v1', requires_key: true, key_placeholder: 'sk-...', default_model: 'deepseek-chat', models: ['deepseek-chat', 'deepseek-reasoner'], hint: 'Официальный API platform.deepseek.com.' },
+  { id: 'groq', name: 'Groq (сверхбыстрый API)', base_url: 'https://api.groq.com/openai/v1', requires_key: true, key_placeholder: 'gsk_...', default_model: 'llama-3.3-70b-versatile', models: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'meta-llama/llama-4-scout-17b-16e-instruct'], hint: 'Мгновенная генерация на console.groq.com.' },
+  { id: 'xai', name: 'xAI (Grok)', base_url: 'https://api.x.ai/v1', requires_key: true, key_placeholder: 'xai-...', default_model: 'grok-3-mini', models: ['grok-3-mini', 'grok-3', 'grok-2-latest'], hint: 'Официальный API xAI (console.x.ai).' },
+  { id: 'mistral', name: 'Mistral AI', base_url: 'https://api.mistral.ai/v1', requires_key: true, key_placeholder: '...', default_model: 'mistral-small-latest', models: ['mistral-small-latest', 'mistral-medium-latest', 'pixtral-large-latest'], hint: 'Официальный API console.mistral.ai.' },
+  { id: 'together', name: 'Together AI', base_url: 'https://api.together.xyz/v1', requires_key: true, key_placeholder: '...', default_model: 'meta-llama/Llama-3.3-70B-Instruct-Turbo', models: ['meta-llama/Llama-3.3-70B-Instruct-Turbo', 'Qwen/Qwen2.5-72B-Instruct-Turbo', 'deepseek-ai/DeepSeek-V3'], hint: 'Облако открытых моделей api.together.ai.' },
+  { id: 'vsegpt', name: 'VseGPT / Polza / РФ-шлюзы', base_url: 'https://api.vsegpt.ru/v1', requires_key: true, key_placeholder: 'sk-or-vv-...', default_model: 'openai/gpt-4o-mini', models: ['openai/gpt-4o-mini', 'google/gemini-2.5-flash', 'deepseek/deepseek-chat'], hint: 'Российские шлюзы VseGPT / Polza / Bothub / AITunnel.' },
+  { id: 'ollama', name: 'Ollama / LM Studio (локально)', base_url: 'http://127.0.0.1:11434/v1', requires_key: false, key_placeholder: 'не требуется (можно оставить пустым)', default_model: 'llama3.2', models: ['llama3.2', 'qwen2.5:7b', 'gemma3:12b', 'mistral'], hint: 'Локальная нейросеть на ПК: Ollama (:11434/v1) или LM Studio (:1234/v1).' },
+  { id: 'custom', name: 'Свой сервис (Custom OpenAI-compatible URL)', base_url: '', requires_key: false, key_placeholder: 'sk-... (если требуется сервисом)', default_model: '', models: [], hint: 'Любой сервер с поддержкой OpenAI /chat/completions.' },
+];
+
 const Settings = {
+  providers: DEFAULT_AI_PROVIDERS,
+  providerProfiles: {},
+  loadedModels: [],
+  _currentProviderId: '',
+
   fields() { return Array.from(document.querySelectorAll('[data-setting]')); },
 
+  getProvider(id) {
+    return this.providers.find(p => p.id === id) || this.providers.find(p => p.id === 'custom') || DEFAULT_AI_PROVIDERS[0];
+  },
+
+  async ensureProvidersLoaded() {
+    try {
+      const r = await API.get('/settings/ai-providers');
+      if (r && Array.isArray(r.providers) && r.providers.length) {
+        this.providers = r.providers;
+        const sel = document.getElementById('set-ai-provider');
+        if (sel) {
+          const cur = sel.value;
+          sel.innerHTML = this.providers.map(p => `<option value="${escape(p.id)}">${escape(p.name)}</option>`).join('');
+          if (cur) sel.value = cur;
+        }
+      }
+    } catch (_) { /* fallback на встроенный список */ }
+  },
+
   async load() {
+    await this.ensureProvidersLoaded();
     let data;
     try {
       data = await API.get('/settings');
@@ -1538,6 +1602,7 @@ const Settings = {
       console.log('[v0] Settings load error:', e.message);
       return;
     }
+    this.providerProfiles = (data && typeof data.ai_provider_profiles === 'object' && data.ai_provider_profiles) ? { ...data.ai_provider_profiles } : {};
     for (const el of this.fields()) {
       const key = el.dataset.setting;
       if (!(key in data)) continue;
@@ -1550,11 +1615,176 @@ const Settings = {
         el.value = val;
       }
     }
+    this._currentProviderId = document.getElementById('set-ai-provider')?.value || data.ai_provider || 'routerai';
     // Глобальная пауза
     const pause = document.getElementById('global-pause-toggle');
     if (pause && 'global_pause' in data) pause.checked = !!data.global_pause;
+    this.syncAIUI();
     // Включаем автосохранение всех полей
     this.wireAutoSave();
+  },
+
+  syncAIUI() {
+    const provSel = document.getElementById('set-ai-provider');
+    const urlInput = document.getElementById('set-gemini-base-url');
+    const keyInput = document.getElementById('set-gemini-api-key');
+    const modelInput = document.getElementById('set-gemini-model');
+    const hintEl = document.getElementById('ai-provider-hint');
+    const badgeEl = document.getElementById('ai-active-badge');
+    if (!provSel) return;
+
+    const p = this.getProvider(provSel.value);
+    if (hintEl) hintEl.textContent = p.hint || '';
+    if (keyInput && p.key_placeholder) keyInput.placeholder = p.key_placeholder;
+    if (urlInput && p.base_url) urlInput.placeholder = p.base_url;
+    if (modelInput && p.default_model) modelInput.placeholder = p.default_model;
+
+    const activeModel = (modelInput?.value || '').trim() || p.default_model || 'модель не задана';
+    if (badgeEl) {
+      badgeEl.textContent = `${p.name.split(' (')[0]} · ${activeModel}`;
+      badgeEl.className = 'pill good';
+    }
+
+    this.renderModelSuggestions(p);
+  },
+
+  renderModelSuggestions(provider) {
+    const chipsWrap = document.getElementById('ai-preset-chips');
+    const datalist = document.getElementById('ai-models-datalist');
+    const modelInput = document.getElementById('set-gemini-model');
+    const curModel = (modelInput?.value || '').trim();
+    const presets = Array.isArray(provider?.models) ? provider.models : [];
+
+    const allModels = Array.from(new Set([...presets, ...this.loadedModels]));
+    if (datalist) {
+      datalist.innerHTML = allModels.slice(0, 250).map(m => `<option value="${escape(m)}"></option>`).join('');
+    }
+    if (chipsWrap) {
+      const chipModels = presets.length ? presets : this.loadedModels.slice(0, 8);
+      if (!chipModels.length) {
+        chipsWrap.innerHTML = '<span class="muted small">Введите название модели или нажмите «Загрузить модели с API»</span>';
+      } else {
+        chipsWrap.innerHTML = chipModels.map(m =>
+          `<button type="button" class="ai-chip ${m === curModel ? 'active' : ''}" data-model="${escape(m)}">${escape(m)}</button>`
+        ).join('');
+        chipsWrap.querySelectorAll('.ai-chip').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const chosen = btn.dataset.model;
+            if (modelInput) modelInput.value = chosen;
+            this.rememberCurrentProviderDraft();
+            this.syncAIUI();
+            await this.saveAIConfigQuiet('Модель выбрана: ' + chosen);
+          });
+        });
+      }
+    }
+  },
+
+  rememberCurrentProviderDraft() {
+    const pid = this._currentProviderId || document.getElementById('set-ai-provider')?.value;
+    if (!pid) return;
+    this.providerProfiles[pid] = {
+      base_url: (document.getElementById('set-gemini-base-url')?.value || '').trim(),
+      api_key: (document.getElementById('set-gemini-api-key')?.value || '').trim(),
+      model: (document.getElementById('set-gemini-model')?.value || '').trim(),
+    };
+  },
+
+  async onProviderChanged() {
+    this.rememberCurrentProviderDraft();
+
+    const provSel = document.getElementById('set-ai-provider');
+    const urlInput = document.getElementById('set-gemini-base-url');
+    const keyInput = document.getElementById('set-gemini-api-key');
+    const modelInput = document.getElementById('set-gemini-model');
+    if (!provSel) return;
+
+    const newId = provSel.value;
+    this._currentProviderId = newId;
+    const p = this.getProvider(newId);
+    const saved = this.providerProfiles[newId] || {};
+
+    if (urlInput) {
+      urlInput.value = saved.base_url || p.base_url || (newId === 'custom' ? urlInput.value : '');
+    }
+    if (keyInput) {
+      keyInput.value = saved.api_key || '';
+    }
+    if (modelInput) {
+      modelInput.value = saved.model || p.default_model || '';
+    }
+
+    this.loadedModels = [];
+    document.getElementById('ai-loaded-models-wrap')?.classList.add('hidden');
+    this.syncAIUI();
+    await this.saveAIConfigQuiet(`Сервис переключён на «${p.name}»`);
+  },
+
+  async saveAIConfigQuiet(toastMsg) {
+    const payload = {
+      ai_provider: document.getElementById('set-ai-provider')?.value || 'custom',
+      gemini_base_url: (document.getElementById('set-gemini-base-url')?.value || '').trim(),
+      gemini_api_key: (document.getElementById('set-gemini-api-key')?.value || '').trim(),
+      gemini_model: (document.getElementById('set-gemini-model')?.value || '').trim(),
+    };
+    try {
+      await API.post('/settings', payload);
+      this.rememberCurrentProviderDraft();
+      if (toastMsg) toast(toastMsg, 'ok');
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  },
+
+  async loadModelsFromAPI() {
+    const btn = document.getElementById('btn-load-ai-models');
+    const wrap = document.getElementById('ai-loaded-models-wrap');
+    const sel = document.getElementById('ai-loaded-models-select');
+    const cnt = document.getElementById('ai-loaded-models-count');
+    const filterInput = document.getElementById('ai-loaded-models-filter');
+    if (btn) { btn.disabled = true; btn.textContent = 'Загрузка…'; }
+    try {
+      const body = {
+        ai_provider: document.getElementById('set-ai-provider')?.value || '',
+        gemini_base_url: (document.getElementById('set-gemini-base-url')?.value || '').trim(),
+        gemini_api_key: (document.getElementById('set-gemini-api-key')?.value || '').trim(),
+      };
+      const r = await API.post('/settings/ai-models', body);
+      const models = Array.isArray(r.models) ? r.models : [];
+      this.loadedModels = models;
+      this.syncAIUI();
+
+      if (models.length && wrap && sel) {
+        wrap.classList.remove('hidden');
+        if (filterInput) filterInput.value = '';
+        this.fillLoadedModelsSelect('');
+        if (cnt) cnt.textContent = `(${models.length})`;
+      }
+
+      if (r.status === 'ok') {
+        toast(`Загружено моделей с API: ${models.length}`, 'ok');
+      } else {
+        toast(r.message || 'Не удалось загрузить модели с сервера', 'error');
+      }
+    } catch (e) {
+      toast(`Ошибка загрузки моделей: ${e.message}`, 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Загрузить модели с API'; }
+    }
+  },
+
+  fillLoadedModelsSelect(query) {
+    const sel = document.getElementById('ai-loaded-models-select');
+    const curModel = (document.getElementById('set-gemini-model')?.value || '').trim();
+    if (!sel) return;
+    const q = (query || '').trim().toLowerCase();
+    const filtered = q ? this.loadedModels.filter(m => m.toLowerCase().includes(q)) : this.loadedModels;
+    if (!filtered.length) {
+      sel.innerHTML = '<option value="">— ничего не найдено —</option>';
+      return;
+    }
+    sel.innerHTML = '<option value="">— выберите модель из списка (' + filtered.length + ') —</option>' +
+      filtered.slice(0, 400).map(m => `<option value="${escape(m)}" ${m === curModel ? 'selected' : ''}>${escape(m)}</option>`).join('');
   },
 
   collect() {
@@ -1583,6 +1813,8 @@ const Settings = {
     btn.textContent = 'Сохранение…';
     try {
       await API.post('/settings', payload);
+      this.rememberCurrentProviderDraft();
+      this.syncAIUI();
       toast('Все настройки сохранены', 'ok');
     } catch (e) {
       toast(e.message, 'error');
@@ -1605,6 +1837,10 @@ const Settings = {
   // Автосохранение одного поля при изменении
   async autoSave(el) {
     const key = el.dataset.setting;
+    if (key === 'ai_provider') {
+      await this.onProviderChanged();
+      return;
+    }
     let value;
     if (el.type === 'checkbox') {
       value = el.checked;
@@ -1619,6 +1855,11 @@ const Settings = {
     }
     const name = this.fieldLabel(el);
     try {
+      if (['gemini_base_url', 'gemini_api_key', 'gemini_model'].includes(key)) {
+        await this.saveAIConfigQuiet(`«${name}» сохранено`);
+        this.syncAIUI();
+        return;
+      }
       await API.post('/settings', { [key]: value });
       if (el.type === 'checkbox') {
         toast(`«${name}» — ${value ? 'включено' : 'выключено'}`, 'ok');
@@ -1637,28 +1878,58 @@ const Settings = {
     for (const el of this.fields()) {
       if (el.dataset.autosaveWired) continue;
       el.dataset.autosaveWired = '1';
-      const evt = (el.type === 'checkbox' || el.tagName === 'SELECT') ? 'change' : 'change';
-      el.addEventListener(evt, () => this.autoSave(el));
+      el.addEventListener('change', () => this.autoSave(el));
     }
   },
 
   async testAI() {
     const out = document.getElementById('settings-test-result');
-    const btn = document.getElementById('btn-test-ai');
-    btn.disabled = true;
-    if (out) out.innerHTML = '<span class="muted">Проверяю нейросеть…</span>';
+    const btns = [
+      document.getElementById('btn-test-ai'),
+      document.getElementById('btn-test-ai-card'),
+      document.getElementById('btn-run-ai-test'),
+    ].filter(Boolean);
+    btns.forEach(b => { b.disabled = true; });
+    if (out) {
+      out.innerHTML = '<div class="ai-test-card"><span class="muted">⏳ Отправляю тестовый запрос к нейросети…</span></div>';
+    }
     try {
-      // Сначала сохраняем ключ/модель, чтобы тест шёл по текущим значениям
-      await API.post('/settings', this.collect());
-      const r = await API.post('/settings/test-ai');
+      // Сохраняем текущие настройки перед проверкой
+      const currentPayload = this.collect();
+      await API.post('/settings', currentPayload);
+      this.rememberCurrentProviderDraft();
+      this.syncAIUI();
+
+      const promptVal = (document.getElementById('ai-test-prompt')?.value || '').trim();
+      const r = await API.post('/settings/test-ai', {
+        ai_provider: currentPayload.ai_provider,
+        gemini_base_url: currentPayload.gemini_base_url,
+        gemini_api_key: currentPayload.gemini_api_key,
+        gemini_model: currentPayload.gemini_model,
+        prompt: promptVal,
+      });
       const ok = r.status === 'ok' || r.status === 'success';
-      if (out) out.innerHTML = `<span class="pill ${ok ? 'good' : 'bad'}">${escape(r.message || (ok ? 'OK' : 'Ошибка'))}</span>`;
+      if (out) {
+        const meta = [
+          `<span class="pill ${ok ? 'good' : 'bad'}">${ok ? '✓ Подключено' : '✕ Ошибка'}</span>`,
+          r.latency_ms !== undefined ? `<span class="pill">${escape(String(r.latency_ms))} мс</span>` : '',
+          r.provider ? `<span class="pill">${escape(r.provider)}</span>` : '',
+          r.model ? `<span class="pill">${escape(r.model)}</span>` : '',
+        ].filter(Boolean).join('');
+        const endpointLine = r.base_url ? `<div class="muted small">Endpoint: <code>${escape(r.base_url)}/chat/completions</code></div>` : '';
+        const bodyBlock = ok
+          ? `<div class="ai-test-reply">${escape(r.reply || r.message || 'OK')}</div>`
+          : `<div class="ai-test-reply" style="color:var(--bad)">${escape(r.message || 'Ошибка проверки')}</div>`;
+        out.innerHTML = `<div class="ai-test-card ${ok ? 'ok' : 'err'}"><div class="ai-test-meta">${meta}</div>${endpointLine}${bodyBlock}</div>`;
+      }
       toast(r.message || (ok ? 'Нейросеть отвечает' : 'Ошибка нейросети'), ok ? 'ok' : 'error');
     } catch (e) {
-      if (out) out.innerHTML = `<span class="pill bad">Ошибка: ${escape(e.message)}</span>`;
+      if (out) {
+        out.innerHTML = `<div class="ai-test-card err"><span class="pill bad">Ошибка</span> <span style="margin-left:8px">${escape(e.message)}</span></div>`;
+      }
       toast(e.message, 'error');
     } finally {
-      btn.disabled = false;
+      btns.forEach(b => { b.disabled = false; });
     }
   },
 };
@@ -1666,6 +1937,57 @@ const Settings = {
 document.getElementById('btn-save-settings')?.addEventListener('click', () => Settings.save());
 document.getElementById('btn-save-behavior')?.addEventListener('click', () => Settings.save());
 document.getElementById('btn-test-ai')?.addEventListener('click', () => Settings.testAI());
+document.getElementById('btn-test-ai-card')?.addEventListener('click', () => Settings.testAI());
+document.getElementById('btn-run-ai-test')?.addEventListener('click', () => Settings.testAI());
+document.getElementById('btn-load-ai-models')?.addEventListener('click', () => Settings.loadModelsFromAPI());
+document.getElementById('btn-reset-ai-url')?.addEventListener('click', async () => {
+  const provId = document.getElementById('set-ai-provider')?.value || 'routerai';
+  const p = Settings.getProvider(provId);
+  const urlInput = document.getElementById('set-gemini-base-url');
+  if (urlInput && p.base_url) {
+    urlInput.value = p.base_url;
+    await Settings.saveAIConfigQuiet('Восстановлен стандартный URL: ' + p.base_url);
+    Settings.syncAIUI();
+  }
+});
+document.getElementById('btn-toggle-ai-key')?.addEventListener('click', (e) => {
+  const inp = document.getElementById('set-gemini-api-key');
+  if (!inp) return;
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  e.currentTarget.textContent = show ? 'Скрыть' : 'Показать';
+});
+document.getElementById('ai-loaded-models-filter')?.addEventListener('input', (e) => {
+  Settings.fillLoadedModelsSelect(e.target.value);
+});
+document.getElementById('ai-loaded-models-select')?.addEventListener('change', async (e) => {
+  const chosen = e.target.value;
+  if (!chosen) return;
+  const modelInput = document.getElementById('set-gemini-model');
+  if (modelInput) modelInput.value = chosen;
+  Settings.syncAIUI();
+  await Settings.saveAIConfigQuiet('Модель выбрана: ' + chosen);
+});
+document.getElementById('set-gemini-model')?.addEventListener('input', () => {
+  Settings.syncAIUI();
+});
+document.getElementById('btn-apply-mode-all')?.addEventListener('click', async () => {
+  const modeSel = document.getElementById('set-work-mode');
+  const chosen = modeSel ? modeSel.value : 'neutral';
+  try {
+    await API.post('/settings', { work_mode: chosen });
+    const accs = await API.get('/accounts');
+    for (const a of (accs || [])) {
+      if (a.work_mode_override) {
+        await API.patch(`/accounts/${a.id}/mode`, { mode: 'inherit' });
+      }
+    }
+    toast(`Режим «${chosen}» применён ко всем аккаунтам`, 'ok');
+    Accounts.refresh();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+});
 document.getElementById('global-pause-toggle')?.addEventListener('change', async (e) => {
   try {
     await API.post('/settings', { global_pause: e.target.checked });

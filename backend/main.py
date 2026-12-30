@@ -150,6 +150,17 @@ PUBLIC_PATHS = {'/', '/index.html', '/login', '/health', '/favicon.ico', '/auth-
 
 
 @app.middleware("http")
+async def no_cache_ui_middleware(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path in ("/", "/index.html") or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
+
+
+@app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     if not DASHBOARD_TOKEN:
         # Auth выключен — пропускаем всё (для локальной разработки)
@@ -1317,9 +1328,17 @@ async def assign_proxy(acc_id: int, data: ProxyAssign):
 
 @app.get("/settings")
 async def get_settings():
+    from utils.ai_provider import resolve_ai_settings
+    ai_cfg = resolve_ai_settings(db)
+    raw_profiles = db.get_setting("ai_provider_profiles", {})
+    if not isinstance(raw_profiles, dict):
+        raw_profiles = {}
     return {
-        "gemini_api_key": db.get_setting("gemini_api_key", Config.GEMINI_API_KEY),
-        "gemini_model": db.get_setting("gemini_model", Config.GEMINI_MODEL),
+        "ai_provider": ai_cfg["provider_id"],
+        "gemini_base_url": ai_cfg["base_url"],
+        "gemini_api_key": ai_cfg["api_key"],
+        "gemini_model": ai_cfg["model"],
+        "ai_provider_profiles": raw_profiles,
         "search_enabled": db.get_setting("search_enabled", Config.SEARCH_ENABLED),
         "search_keywords": db.get_setting("search_keywords", "\n".join(Config.load_keywords())),
         "min_channel_subs": db.get_setting("min_channel_subs", 20000),
@@ -1369,8 +1388,11 @@ async def get_settings():
     }
 
 class SettingsUpdate(BaseModel):
+    ai_provider: Optional[str] = None
+    gemini_base_url: Optional[str] = None
     gemini_api_key: Optional[str] = None
     gemini_model: Optional[str] = None
+    ai_provider_profiles: Optional[Dict] = None
     search_enabled: Optional[bool] = None
     search_keywords: Optional[str] = None
     min_channel_subs: Optional[int] = None
@@ -1420,60 +1442,177 @@ class SettingsUpdate(BaseModel):
 
 @app.post("/settings")
 async def update_settings(settings: SettingsUpdate):
+    from utils.ai_provider import normalize_base_url, detect_provider_from_url, resolve_ai_settings
+
     payload = settings.model_dump(exclude_none=True)
     # Глобальная пауза — отдельной веткой, синхронизируем с воркерами
     if 'global_pause' in payload:
         _set_global_pause(payload.pop('global_pause'))
+
+    # Нормализуем Base URL и провайдер, если переданы
+    if "gemini_base_url" in payload:
+        prov_hint = payload.get("ai_provider") or db.get_setting("ai_provider", "")
+        payload["gemini_base_url"] = normalize_base_url(payload["gemini_base_url"], prov_hint or None)
+        if "ai_provider" not in payload or not payload["ai_provider"]:
+            payload["ai_provider"] = detect_provider_from_url(payload["gemini_base_url"])
+
     for key, value in payload.items():
         db.set_setting(key, value)
+
+    # Автоматически запоминаем профиль (ключ/модель/URL) для текущего AI-провайдера,
+    # чтобы при переключении между сервисами ключи не терялись
+    if any(k in payload for k in ("ai_provider", "gemini_base_url", "gemini_api_key", "gemini_model")):
+        ai_cfg = resolve_ai_settings(db)
+        profiles = db.get_setting("ai_provider_profiles", {})
+        if not isinstance(profiles, dict):
+            profiles = {}
+        pid = ai_cfg["provider_id"]
+        prev = profiles.get(pid) if isinstance(profiles.get(pid), dict) else {}
+        profiles[pid] = {
+            "base_url": ai_cfg["base_url"],
+            "api_key": ai_cfg["api_key"] if ai_cfg["api_key"] else prev.get("api_key", ""),
+            "model": ai_cfg["model"] if ai_cfg["model"] else prev.get("model", ""),
+        }
+        db.set_setting("ai_provider_profiles", profiles)
+
     return {"status": "success"}
 
-@app.post("/settings/test-ai")
-async def test_ai_connection():
-    """Тестирует подключение к нейросети"""
-    from utils.async_http import AsyncHTTPClient
-    
-    api_key = db.get_setting("gemini_api_key", Config.GEMINI_API_KEY)
-    model = db.get_setting("gemini_model", Config.GEMINI_MODEL)
-    base_url = Config.GEMINI_BASE_URL.rstrip('/')
-    endpoint = f"{base_url}/chat/completions"
-    
-    if not api_key:
-        return {"status": "error", "message": "❌ API ключ не настроен"}
-    
+
+@app.get("/settings/ai-providers")
+async def get_ai_providers():
+    """Возвращает каталог поддерживаемых AI-сервисов и рекомендованных моделей."""
+    from utils.ai_provider import AI_PROVIDERS
+    return {"providers": AI_PROVIDERS}
+
+
+@app.post("/settings/ai-models")
+async def list_ai_models(request: Request):
+    """Загружает актуальный список моделей с API выбранного провайдера (/models)."""
+    from utils.ai_provider import fetch_available_models, resolve_ai_settings
+
     try:
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
+
+    cur = resolve_ai_settings(
+        db,
+        provider_override=body.get("ai_provider"),
+        base_url_override=body.get("gemini_base_url"),
+        api_key_override=body.get("gemini_api_key"),
+    )
+    return await fetch_available_models(
+        base_url=cur["base_url"],
+        api_key=cur["api_key"],
+        provider_id=cur["provider_id"],
+    )
+
+
+@app.post("/settings/test-ai")
+async def test_ai_connection(request: Request):
+    """Тестирует подключение к нейросети (с поддержкой любых OpenAI-совместимых сервисов и живого промпта)."""
+    from utils.async_http import AsyncHTTPClient
+    from utils.ai_provider import resolve_ai_settings, send_chat_completion
+
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
+
+    cfg = resolve_ai_settings(
+        db,
+        provider_override=body.get("ai_provider"),
+        base_url_override=body.get("gemini_base_url"),
+        api_key_override=body.get("gemini_api_key"),
+        model_override=body.get("gemini_model"),
+    )
+
+    if cfg["requires_key"] and not cfg["api_key"]:
+        return {
+            "status": "error",
+            "message": f"❌ API ключ не указан для сервиса «{cfg['provider_name']}»",
+            "provider": cfg["provider_name"],
+            "base_url": cfg["base_url"],
+            "model": cfg["model"],
         }
-        payload = {
-            "model": model,
-            "messages": [{"role": "user", "content": "Say 'OK' if you can hear me"}],
-            "max_tokens": 10
+
+    if not cfg["model"]:
+        return {
+            "status": "error",
+            "message": "❌ Укажите название модели",
+            "provider": cfg["provider_name"],
+            "base_url": cfg["base_url"],
         }
-        
-        async with AsyncHTTPClient(timeout=30.0) as client:
-            response = await client.post(endpoint, json_data=payload, headers=headers)
-            if response.success:
-                data = response.data
-                if isinstance(data, dict):
-                    reply = data.get('choices', [{}])[0].get('message', {}).get('content', '').strip()
-                else:
-                    reply = str(data)[:100]
-                return {
-                    "status": "ok", 
-                    "message": f"✅ Нейросеть работает! Модель: {model}",
-                    "reply": reply
-                }
-            else:
-                error_data = response.data
-                error_text = str(error_data)[:200] if error_data else f"HTTP {response.status}"
-                return {
-                    "status": "error",
-                    "message": f"❌ Ошибка API ({response.status}): {error_text}"
-                }
+
+    custom_prompt = str(body.get("prompt") or "").strip()
+    if custom_prompt:
+        messages = [
+            {
+                "role": "system",
+                "content": "Отвечай кратко, живо и естественно на русском языке (1 короткое предложение).",
+            },
+            {"role": "user", "content": custom_prompt},
+        ]
+    else:
+        messages = [
+            {
+                "role": "user",
+                "content": "Ответь одной короткой фразой на русском: связь работает!",
+            }
+        ]
+
+    t0 = time.perf_counter()
+    try:
+        async with AsyncHTTPClient(max_retries=0, timeout=30.0) as client:
+            response, reply, err_text = await send_chat_completion(
+                client,
+                endpoint=cfg["chat_endpoint"],
+                headers=cfg["headers"],
+                model=cfg["model"],
+                messages=messages,
+                max_tokens=256,
+                temperature=0.7,
+            )
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+
+        if response.success:
+            return {
+                "status": "ok",
+                "message": f"✅ {cfg['provider_name']} отвечает ({latency_ms} мс) · Модель: {cfg['model']}",
+                "reply": reply or "(пустой текстовый ответ — соединение установлено)",
+                "provider": cfg["provider_name"],
+                "provider_id": cfg["provider_id"],
+                "base_url": cfg["base_url"],
+                "endpoint": cfg["chat_endpoint"],
+                "model": cfg["model"],
+                "latency_ms": latency_ms,
+            }
+        else:
+            return {
+                "status": "error",
+                "message": f"❌ Ошибка API ({response.status}): {err_text}",
+                "provider": cfg["provider_name"],
+                "provider_id": cfg["provider_id"],
+                "base_url": cfg["base_url"],
+                "endpoint": cfg["chat_endpoint"],
+                "model": cfg["model"],
+                "latency_ms": latency_ms,
+            }
     except Exception as e:
-        return {"status": "error", "message": f"❌ Ошибка подключения: {str(e)}"}
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "status": "error",
+            "message": f"❌ Ошибка подключения к {cfg['base_url']}: {str(e)}",
+            "provider": cfg["provider_name"],
+            "provider_id": cfg["provider_id"],
+            "base_url": cfg["base_url"],
+            "model": cfg["model"],
+            "latency_ms": latency_ms,
+        }
 
 
 @app.get("/proxies")
@@ -3440,7 +3579,14 @@ async def serve_index():
     """Главная страница — однофайловый дашборд."""
     index_path = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(index_path):
-        return FileResponse(index_path)
+        return FileResponse(
+            index_path,
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
     return JSONResponse({
         "error": "Frontend не собран. Файл static/index.html не найден.",
         "api_docs": "/docs",

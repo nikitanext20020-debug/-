@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple, List
 
 from utils.async_http import AsyncHTTPClient
+from utils.ai_provider import resolve_ai_settings, send_chat_completion
 from config import Config
 
 
@@ -137,20 +138,17 @@ class JunkChatClassifier:
 
     # ----------- LLM-classifier --------------------------------------------
 
+    def _get_ai_config(self) -> dict:
+        return resolve_ai_settings(self.db)
+
     def _get_api_key(self) -> str:
-        if self.db:
-            return (self.db.get_setting("gemini_api_key", Config.GEMINI_API_KEY)
-                    or Config.GEMINI_API_KEY)
-        return Config.GEMINI_API_KEY
+        return self._get_ai_config()["api_key"]
 
     def _get_model(self) -> str:
-        if self.db:
-            return (self.db.get_setting("gemini_model", Config.GEMINI_MODEL)
-                    or Config.GEMINI_MODEL)
-        return Config.GEMINI_MODEL
+        return self._get_ai_config()["model"]
 
     def _get_endpoint(self) -> str:
-        return f"{Config.GEMINI_BASE_URL.rstrip('/')}/chat/completions"
+        return self._get_ai_config()["chat_endpoint"]
 
     async def _llm_check(self, title: str, about: str, members_count: int) -> JunkVerdict:
         """Спрашивает у LLM, мусорный ли чат."""
@@ -175,29 +173,26 @@ class JunkChatClassifier:
             f"Участников: {members_count}"
         )
 
-        payload = {
-            "model": self._get_model(),
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "max_tokens": 80,
-            "temperature": 0.2,
-        }
-        headers = {
-            "Authorization": f"Bearer {self._get_api_key()}",
-            "Content-Type": "application/json",
-        }
+        cfg = self._get_ai_config()
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
 
         try:
-            resp = await self._http.post(self._get_endpoint(), json_data=payload, headers=headers)
+            resp, content, _ = await send_chat_completion(
+                self._http,
+                endpoint=cfg["chat_endpoint"],
+                headers=cfg["headers"],
+                model=cfg["model"],
+                messages=messages,
+                max_tokens=120,
+                temperature=0.2,
+            )
             if not resp.success:
                 return JunkVerdict(False, f"LLM error {resp.status}", 0.0, used_llm=True)
 
-            content = (resp.data.get("choices", [{}])[0]
-                            .get("message", {})
-                            .get("content", "") or "")
-            content = content.strip()
+            content = (content or "").strip()
             # Изредка модель оборачивает в ```json ... ```
             if content.startswith("```"):
                 content = content.strip("`")

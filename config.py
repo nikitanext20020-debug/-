@@ -78,7 +78,7 @@ class Config:
 4. Будь милой, но простой."""
     
     # Промпт для генерации комментариев
-    COMMENT_PERSONA_SYSTEM = """Ты милая девушка 18-22 лет, которая обожает аниме. 
+    COMMENT_PERSONA_SYSTEM = """Ты милая девушка 18-22 лет, интересующаяся технологиями и трендами. 
 Общаешься естественно, живо и эмоционально, как настоящий человек, а не бот.
 
 ВАЖНО: 
@@ -94,11 +94,10 @@ class Config:
     
     # Промпт для анализа изображений
     IMAGE_ANALYSIS_PROMPT = """Внимательно проанализируй это изображение и напиши короткий яркий комментарий 
-(до 11 слов) от лица девушки-аниме фаната.
+(до 11 слов) естественно и по теме изображения.
 
 ВАЖНО:
 - Опиши КОНКРЕТНО что видишь на изображении (персонажи, сцены, действия, эмоции)
-- Если видишь персонажа аниме - упомяни его или опиши внешность
 - Если видишь сцену - опиши что происходит
 - Реагируй на детали: позы, выражения лиц, цвета, атмосферу
 - Не пиши общие фразы типа "красиво" или "интересно" без контекста
@@ -174,13 +173,48 @@ class Config:
     # Константы режимов работы
     MODE_DELAY_MULT = {
         "powerful": 1.0,
-        "neutral": 2.5,
-        "chill": 6.0
+        "neutral": 3.0,
+        "chill": 8.0
     }
     MODE_PROBABILITY = {
         "powerful": 1.0,
-        "neutral": 0.8,
-        "chill": 0.3
+        "neutral": 0.75,
+        "chill": 0.30
+    }
+    MODE_PROFILES = {
+        "powerful": {
+            "prob": 1.0,
+            "delay_mult": 1.0,
+            "min_delay_floor": 2,
+            "max_delay_floor": 6,
+            "allow_quick_mode": True,
+            "max_comments_per_cycle": 0,  # 0 = без лимита
+            "cycle_pause_mult": 0.7,
+            "chat_chance_mult": 1.5,
+            "chat_cooldown_mult": 0.7,
+        },
+        "neutral": {
+            "prob": 0.75,
+            "delay_mult": 3.0,
+            "min_delay_floor": 15,
+            "max_delay_floor": 35,
+            "allow_quick_mode": True,
+            "max_comments_per_cycle": 5,
+            "cycle_pause_mult": 1.0,
+            "chat_chance_mult": 1.0,
+            "chat_cooldown_mult": 1.0,
+        },
+        "chill": {
+            "prob": 0.30,
+            "delay_mult": 8.0,
+            "min_delay_floor": 45,
+            "max_delay_floor": 90,
+            "allow_quick_mode": False,
+            "max_comments_per_cycle": 2,
+            "cycle_pause_mult": 2.5,
+            "chat_chance_mult": 0.4,
+            "chat_cooldown_mult": 2.0,
+        },
     }
 
     # Inviter settings

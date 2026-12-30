@@ -26,7 +26,28 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from telethon import TelegramClient
-from telethon.tl.types import KeyboardButtonCallback
+try:
+    from telethon.tl.types import KeyboardButtonCallback
+except ImportError:  # Telethon >= 1.46
+    KeyboardButtonCallback = None
+try:
+    from telethon.tl.types import KeyboardInlineButton, InlineButtonTypeCallback
+except ImportError:
+    KeyboardInlineButton = None
+    InlineButtonTypeCallback = None
+
+
+def _get_callback_button_data(btn) -> Optional[bytes]:
+    if KeyboardButtonCallback is not None and isinstance(btn, KeyboardButtonCallback):
+        return getattr(btn, "data", None)
+    if (
+        KeyboardInlineButton is not None
+        and InlineButtonTypeCallback is not None
+        and isinstance(btn, KeyboardInlineButton)
+        and isinstance(getattr(btn, "type", None), InlineButtonTypeCallback)
+    ):
+        return getattr(btn.type, "data", None)
+    return None
 from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
 
 
@@ -220,7 +241,8 @@ class SpamBotChecker:
             try:
                 for row in bot_msg.reply_markup.rows:
                     for btn in row.buttons:
-                        if not isinstance(btn, KeyboardButtonCallback):
+                        cb_data = _get_callback_button_data(btn)
+                        if cb_data is None:
                             continue
                         btn_text = (btn.text or "").lower()
                         # Жмём кнопки уведомления / снятия блока
@@ -229,7 +251,7 @@ class SpamBotChecker:
                             "i won", "не буду",
                         ]):
                             await self.client(GetBotCallbackAnswerRequest(
-                                peer=bot, msg_id=bot_msg.id, data=btn.data
+                                peer=bot, msg_id=bot_msg.id, data=cb_data
                             ))
                             pressed = True
                             await asyncio.sleep(2.0)

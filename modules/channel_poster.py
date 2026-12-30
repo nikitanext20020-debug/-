@@ -14,6 +14,7 @@ from telethon.errors import FloodWaitError, PeerFloodError, ChatWriteForbiddenEr
 from config import Config
 from utils.database import Database
 from utils.async_http import AsyncHTTPClient
+from utils.ai_provider import resolve_ai_settings, send_chat_completion
 
 
 class ChannelPoster:
@@ -41,36 +42,24 @@ class ChannelPoster:
         return self._http_client
 
     async def _generate_content(self, prompt: str) -> str:
-        """Генерирует контент через Gemini AI"""
+        """Генерирует контент через настроенный AI сервис"""
         try:
-            api_key = self.db.get_setting("gemini_api_key", Config.GEMINI_API_KEY) if self.db else Config.GEMINI_API_KEY
-            model = self.db.get_setting("gemini_model", Config.GEMINI_MODEL) if self.db else Config.GEMINI_MODEL
-
-            headers = {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json"
-            }
-
-            base_url = Config.GEMINI_BASE_URL.rstrip('/')
-            endpoint = f"{base_url}/chat/completions"
-
-            payload = {
-                "model": model,
-                "messages": [
-                    {"role": "user", "content": prompt}
-                ],
-                "max_tokens": 500,
-                "temperature": 0.8
-            }
-
+            cfg = resolve_ai_settings(self.db)
             client = self._get_http_client()
-            response = await client.post(endpoint, json_data=payload, headers=headers)
+            response, content, err = await send_chat_completion(
+                client,
+                endpoint=cfg["chat_endpoint"],
+                headers=cfg["headers"],
+                model=cfg["model"],
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=500,
+                temperature=0.8,
+            )
 
-            if response.success and isinstance(response.data, dict):
-                content = response.data.get('choices', [{}])[0].get('message', {}).get('content', '')
+            if response.success:
                 return content.strip()
             else:
-                self._log(f"Ошибка API генерации ({response.status}): {response.data}", "error")
+                self._log(f"Ошибка API генерации ({response.status}): {err or response.data}", "error")
                 return ""
 
         except Exception as e:

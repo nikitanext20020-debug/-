@@ -230,7 +230,7 @@ class KeywordSearch:
         if not Config.SEARCH_ENABLED:
             return {'channels': [], 'posts': [], 'added_channels': []}
         
-        print("🔍 Начинаю поиск качественных аниме каналов...")
+        print("🔍 Начинаю поиск каналов по ключевым словам...")
         channels = await self.search_channels_by_keywords()
         
         added_channels = []
@@ -253,7 +253,7 @@ class KeywordSearch:
                     print(f"  ➕ Добавлен качественный канал: {username}")
             
             if added_channels:
-                print(f"✅ Добавлено {len(added_channels)} новых аниме каналов в БД")
+                print(f"✅ Добавлено {len(added_channels)} новых каналов в БД")
         
         return {
             'channels': channels,

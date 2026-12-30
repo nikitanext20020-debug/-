@@ -101,7 +101,7 @@ def main():
     print("  Остановить: Ctrl+C")
     print("=" * 52)
 
-    _open_browser_later(url)
+    _open_browser_later(f"{url}/?v={int(time.time())}")
 
     import uvicorn
     try:

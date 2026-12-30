@@ -1,7 +1,28 @@
 from telethon import TelegramClient, events
 from telethon.tl.functions.messages import GetDiscussionMessageRequest, ImportChatInviteRequest, GetBotCallbackAnswerRequest
 from telethon.tl.functions.channels import GetFullChannelRequest, JoinChannelRequest, LeaveChannelRequest
-from telethon.tl.types import KeyboardButtonCallback
+try:
+    from telethon.tl.types import KeyboardButtonCallback
+except ImportError:  # Telethon >= 1.46
+    KeyboardButtonCallback = None
+try:
+    from telethon.tl.types import KeyboardInlineButton, InlineButtonTypeCallback
+except ImportError:
+    KeyboardInlineButton = None
+    InlineButtonTypeCallback = None
+
+
+def _get_callback_button_data(button):
+    if KeyboardButtonCallback is not None and isinstance(button, KeyboardButtonCallback):
+        return getattr(button, 'data', None)
+    if (
+        KeyboardInlineButton is not None
+        and InlineButtonTypeCallback is not None
+        and isinstance(button, KeyboardInlineButton)
+        and isinstance(getattr(button, 'type', None), InlineButtonTypeCallback)
+    ):
+        return getattr(button.type, 'data', None)
+    return None
 from telethon.errors import (
     MessageIdInvalidError, FloodWaitError, UserAlreadyParticipantError,
     InviteHashExpiredError, ChannelPrivateError, UserDeactivatedBanError,
@@ -830,9 +851,10 @@ class BotWorker:
                 self.log(f"⏸️ Аккаунт на паузе (rate limit). Ожидание {wait_time} сек...")
                 await asyncio.sleep(min(wait_time, 3600))
         
-        # Первичная синхронизация при запуске
-        self.log("🚀 Синхронизация ваших подписок и каналов...")
-        await self._sync_user_subscriptions()
+        # Первичная синхронизация подписок (по умолчанию выключена, чтобы старые личные подписки не засоряли БД)
+        if self.db.get_setting("sync_account_subscriptions", False):
+            self.log("🚀 Синхронизация ваших подписок по ключевым словам...")
+            await self._sync_user_subscriptions()
         
         # ✅ NEW: Сохраняем имя аккаунта из Телеграма
         try:
@@ -910,7 +932,7 @@ class BotWorker:
                     await self._process_auto_invite()
                 
                 # Периодические задачи
-                if cycle % 10 == 0:
+                if cycle % 10 == 0 and self.db.get_setting("sync_account_subscriptions", False):
                     self.log("📡 Повторная проверка подписок...")
                     await self._sync_user_subscriptions()
                     
@@ -953,8 +975,12 @@ class BotWorker:
                     except Exception as e:
                         self.log(f"⚠️ junk_chat scan error: {e}", "warning")
                 
-                cycle_pause = self._get_cached_setting("cycle_pause_seconds", 60)
-                await asyncio.sleep(cycle_pause)
+                cur_mode = self._get_current_mode()
+                mode_prof = self._get_mode_profile(cur_mode)
+                base_cycle_pause = max(10, int(self._get_cached_setting("cycle_pause_seconds", 60) or 60))
+                eff_cycle_pause = max(15, int(base_cycle_pause * float(mode_prof.get("cycle_pause_mult", 1.0))))
+                self.log(f"⏸️ Пауза между циклами: {eff_cycle_pause} сек. (режим: {cur_mode})")
+                await self._sleep_with_mode_watch(eff_cycle_pause, cur_mode)
             except Exception as e:
                 self.log(f"❌ Ошибка в цикле: {e}", "error")
                 await asyncio.sleep(30)
@@ -1030,7 +1056,6 @@ class BotWorker:
             return
 
         mode = self._get_current_mode()
-        prob = Config.MODE_PROBABILITY.get(mode, 1.0)
         
         # Получаем режим комментирования
         comment_mode = self._get_cached_setting("comment_channels_mode", "all")
@@ -1041,9 +1066,17 @@ class BotWorker:
         processed_count = 0
         skipped_old = 0
         skipped_processed = 0
+        skipped_by_mode = 0
         
         for name in self.active_channels:
             if not self.is_running: break
+            mode = self._get_current_mode()
+            mode_profile = self._get_mode_profile(mode)
+            prob = float(mode_profile.get("prob", Config.MODE_PROBABILITY.get(mode, 1.0)))
+            max_per_cycle = int(mode_profile.get("max_comments_per_cycle", 0) or 0)
+            if max_per_cycle > 0 and processed_count >= max_per_cycle:
+                self.log(f"😴 Режим {mode}: лимит {max_per_cycle} комм. за цикл достигнут, остальные каналы в следующем цикле")
+                break
             
             # Фильтрация по режиму комментирования
             # Определяем приватный ли канал (все форматы)
@@ -1084,10 +1117,7 @@ class BotWorker:
                 # Канал уже заблокирован другим аккаунтом
                 continue
                 
-            # Шанс пропуска поста в зависимости от режима
-            if random.random() > prob:
-                self.db.unlock_channel(name)  # Освобождаем если пропускаем
-                continue
+
 
             try:
                 # Для числовых ID (приватные каналы) используем PeerChannel
@@ -1156,6 +1186,15 @@ class BotWorker:
                 # Проверяем, не обработан ли пост ЛЮБЫМ аккаунтом (предотвращаем дубли)
                 if self.db.is_post_processed_by_any(name, post.id):
                     skipped_processed += 1
+                    self.db.unlock_channel(name)
+                    continue
+
+                # Вероятностный пропуск поста по режиму (chill=30%, neutral=75%, powerful=100%).
+                # Помечаем пост обработанным, чтобы НЕ комментировать его в следующем цикле!
+                if prob < 1.0 and random.random() > prob:
+                    self.db.mark_post_processed(self.account_id, name, post.id)
+                    skipped_by_mode += 1
+                    self.log(f"😴 Режим {mode}: пропускаю пост #{post.id} в {name} (шанс комментинга {int(prob * 100)}%)")
                     self.db.unlock_channel(name)
                     continue
                 
@@ -1314,9 +1353,11 @@ class BotWorker:
                     await self.reaction_manager.send_reaction(channel, post.id)
                 
                 # Проверяем режим быстрого комментария
-                # Быстрый режим работает ТОЛЬКО для свежих постов (по умолчанию < 5 минут)
-                quick_mode = self._get_cached_setting("quick_comment_mode", False)
+                # В режиме chill быстрый снайпинг заглушкой '_' принудительно отключён
+                quick_mode = bool(self._get_cached_setting("quick_comment_mode", False)) and bool(mode_profile.get("allow_quick_mode", True))
                 quick_max_age_minutes = self._get_cached_setting("quick_comment_max_age_minutes", 5)
+                if not mode_profile.get("allow_quick_mode", True) and self._get_cached_setting("quick_comment_mode", False):
+                    self.log(f"😴 Режим {mode}: Quick Mode отключён для естественного темпа")
                 
                 # Проверяем возраст поста для быстрого режима
                 if quick_mode and post.date:
@@ -1423,19 +1464,13 @@ class BotWorker:
                             pass
                         result = await self._send_comment_message(channel, comment, post.id, channel_name=name)
                 else:
-                    # ОБЫЧНЫЙ РЕЖИМ: задержка и отправка
-                    delay_mult = Config.MODE_DELAY_MULT.get(mode, 1.0)
-                    delay_min = self._get_cached_setting("comment_delay_min", Config.COMMENT_DELAY_MIN)
-                    delay_max = self._get_cached_setting("comment_delay_max", Config.COMMENT_DELAY_MAX)
-                    
-                    # Режим прогрева - увеличиваем задержки в 2.5 раза (только для обычного режима)
-                    if self._get_cached_setting("warmup_mode", False):
-                        delay_mult *= 2.5
-                        self.log(f"🔥 Warmup Mode активен - задержки увеличены в 2.5 раза")
-                    
-                    delay = random.randint(delay_min, delay_max) * delay_mult
-                    self.log(f"⏳ Ожидание {delay:.1f} сек. (Режим: {mode})")
-                    await asyncio.sleep(delay)
+                    # ОБЫЧНЫЙ РЕЖИМ: реальная задержка по профилю режима и отправка
+                    delay = self._compute_mode_comment_delay(mode)
+                    self.log(f"⏳ Ожидание {delay:.1f} сек. перед отправкой (режим: {mode})")
+                    await self._sleep_with_mode_watch(delay, mode)
+                    if not self.is_running:
+                        self.db.unlock_channel(name)
+                        break
                     
                     result = await self._send_comment_message(channel, comment, post.id, channel_name=name)
 
@@ -1445,6 +1480,7 @@ class BotWorker:
                     self.db.unlock_channel(name)
                     continue
                 
+                processed_count += 1
                 self.db.mark_post_processed(self.account_id, name, post.id)
                 self.db.increment_stat(self.account_id, 'comments')
                 
@@ -1460,6 +1496,10 @@ class BotWorker:
                 log_link = f"https://t.me/{clean_name}/{post.id}?comment={result.id}"
                 
                 self.log(f"✅ Комментарий отправлен в {name}: {log_link}")
+                if quick_mode and mode != "powerful":
+                    post_quick_pause = self._compute_mode_comment_delay(mode)
+                    self.log(f"⏳ Пауза после быстрого коммента: {post_quick_pause:.1f} сек. (режим: {mode})")
+                    await self._sleep_with_mode_watch(post_quick_pause, mode)
 
                 # Проверяем, что коммент реально виден (ловим теневой бан/премодерацию)
                 if self._get_cached_setting("verify_comment_published", True):
@@ -1734,8 +1774,11 @@ class BotWorker:
                     self.log(f"⛔ Слишком много ошибок. Аккаунт приостановлен.", "error")
         
         # Итоговый лог цикла
-        if skipped_old > 0 or skipped_processed > 0:
-            self.log(f"📊 Итог: старых постов {skipped_old}, уже обработано {skipped_processed}")
+        if skipped_old > 0 or skipped_processed > 0 or skipped_by_mode > 0 or processed_count > 0:
+            self.log(
+                f"📊 Итог цикла ({mode}): отправлено {processed_count}, пропущено режимом {skipped_by_mode}, "
+                f"старых {skipped_old}, уже обработано {skipped_processed}"
+            )
 
     def _get_current_mode(self) -> str:
         """Определяет текущий режим работы на основе настроек и времени"""
@@ -1758,10 +1801,64 @@ class BotWorker:
                 if 0 <= msk_hour < 8:
                     return "chill"
             
-            return global_mode
+            return global_mode if global_mode in Config.MODE_DELAY_MULT else "neutral"
         except Exception as e:
             print(f"[DB ERROR] _get_current_mode: {e}")
             return "neutral"
+
+    def _get_mode_profile(self, mode: Optional[str] = None) -> dict:
+        """Возвращает полный профиль параметров активного режима (powerful / neutral / chill)."""
+        m = mode or self._get_current_mode()
+        profiles = getattr(Config, "MODE_PROFILES", {})
+        if m in profiles:
+            return profiles[m]
+        return {
+            "prob": Config.MODE_PROBABILITY.get(m, 0.75),
+            "delay_mult": Config.MODE_DELAY_MULT.get(m, 3.0),
+            "min_delay_floor": 15,
+            "max_delay_floor": 35,
+            "allow_quick_mode": m != "chill",
+            "max_comments_per_cycle": 2 if m == "chill" else (5 if m == "neutral" else 0),
+            "cycle_pause_mult": 2.5 if m == "chill" else (0.7 if m == "powerful" else 1.0),
+            "chat_chance_mult": 0.4 if m == "chill" else (1.5 if m == "powerful" else 1.0),
+            "chat_cooldown_mult": 2.0 if m == "chill" else (0.7 if m == "powerful" else 1.0),
+        }
+
+    def _compute_mode_comment_delay(self, mode: str) -> float:
+        """Считает реальную паузу перед комментарием с учётом режима и настроек."""
+        profile = self._get_mode_profile(mode)
+        delay_mult = float(profile.get("delay_mult", Config.MODE_DELAY_MULT.get(mode, 1.0)))
+        base_min = int(self._get_cached_setting("comment_delay_min", Config.COMMENT_DELAY_MIN) or Config.COMMENT_DELAY_MIN)
+        base_max = int(self._get_cached_setting("comment_delay_max", Config.COMMENT_DELAY_MAX) or Config.COMMENT_DELAY_MAX)
+        if base_max < base_min:
+            base_max = base_min
+
+        eff_min = max(float(profile.get("min_delay_floor", 1)), base_min * delay_mult)
+        eff_max = max(float(profile.get("max_delay_floor", 3)), base_max * delay_mult)
+        if eff_max < eff_min:
+            eff_max = eff_min
+
+        delay = random.uniform(eff_min, eff_max)
+        if self._get_cached_setting("warmup_mode", False):
+            delay *= 2.0
+        return delay
+
+    async def _sleep_with_mode_watch(self, total_seconds: float, started_mode: str):
+        """Спит с проверкой остановки и мгновенным пробуждением, если пользователь переключил режим на более быстрый."""
+        rank = {"chill": 0, "neutral": 1, "powerful": 2}
+        start_rank = rank.get(started_mode, 1)
+        end_at = time.monotonic() + max(0.0, float(total_seconds))
+        while self.is_running:
+            rem = end_at - time.monotonic()
+            if rem <= 0:
+                break
+            await asyncio.sleep(min(1.5, rem))
+            if not self.is_running:
+                break
+            new_mode = self._get_current_mode()
+            if rank.get(new_mode, 1) > start_rank:
+                self.log(f"⚡ Режим изменён {started_mode} → {new_mode}, ускоряю ожидание")
+                break
 
     async def _process_chats(self):
         """Логика общения в группах/чатах - ответы на сообщения через нейросеть"""
@@ -1772,12 +1869,18 @@ class BotWorker:
             # Минимальное количество участников для чатов
             min_chat_members = self.db.get_setting("min_chat_members", 100)
             
-            # Интервал между сообщениями в один чат (из настроек, по умолчанию 30 минут)
-            chat_interval_minutes = self.db.get_setting("chat_message_interval_minutes", 30)
+            chat_mode = self._get_current_mode()
+            chat_prof = self._get_mode_profile(chat_mode)
+            # Интервал между сообщениями в один чат с учётом режима
+            chat_interval_minutes = max(5, int(
+                (self.db.get_setting("chat_message_interval_minutes", 30) or 30)
+                * float(chat_prof.get("chat_cooldown_mult", 1.0))
+            ))
             chat_cooldown_seconds = chat_interval_minutes * 60
             
-            # Шанс ответить в чате (из настроек, по умолчанию 3%)
-            chat_reply_chance = self.db.get_setting("chat_reply_chance", 0.03)
+            # Шанс ответить в чате с учётом режима
+            base_chat_chance = float(self.db.get_setting("chat_reply_chance", 0.03) or 0.03)
+            chat_reply_chance = min(1.0, base_chat_chance * float(chat_prof.get("chat_chance_mult", 1.0)))
             
             async for dialog in self.client.iter_dialogs(limit=30):
                 if not self.is_running:
@@ -2507,7 +2610,8 @@ class BotWorker:
                 # Ищем подходящую кнопку для нажатия
                 for row in message.reply_markup.rows:
                     for button in row.buttons:
-                        if not isinstance(button, KeyboardButtonCallback):
+                        cb_data = _get_callback_button_data(button)
+                        if cb_data is None:
                             continue
                         
                         button_text = (button.text or '').lower()
@@ -2522,7 +2626,7 @@ class BotWorker:
                                 await self.client(GetBotCallbackAnswerRequest(
                                     peer=event.chat_id,
                                     msg_id=message.id,
-                                    data=button.data
+                                    data=cb_data
                                 ))
                                 
                                 chat_name = getattr(event.chat, 'title', str(event.chat_id))
@@ -2541,135 +2645,122 @@ class BotWorker:
         
         self.log("🛡️ Обработчик антиспам-кнопок активирован")
 
+    def _get_target_keywords(self) -> List[str]:
+        """Загружает целевые ключевые слова из настроек БД (или data/keywords.txt)."""
+        raw_keywords = self.db.get_setting("search_keywords", "") if self.db else ""
+        parsed_keywords: List[str] = []
+        seen_keywords = set()
+        if isinstance(raw_keywords, str) and raw_keywords.strip():
+            for item in raw_keywords.replace(",", "\n").splitlines():
+                kw = item.strip()
+                key = kw.casefold()
+                if kw and key not in seen_keywords:
+                    seen_keywords.add(key)
+                    parsed_keywords.append(kw)
+        if not parsed_keywords:
+            for item in Config.load_keywords():
+                kw = item.strip()
+                key = kw.casefold()
+                if kw and key not in seen_keywords:
+                    seen_keywords.add(key)
+                    parsed_keywords.append(kw)
+        return parsed_keywords
+
+    @staticmethod
+    def _matches_target_keywords(title: str, username: str, keywords: List[str]) -> bool:
+        """
+        Проверяет соответствие названия/юзернейма канала ключевым словам пользователя.
+        Короткие токены (<= 3 символов: ИИ, AI, аи, GPT, LLM) ищутся строго по границам слов,
+        чтобы 'AI'/'аи'/'ИИ' не срабатывали внутри слов вроде 'hentai', 'isekai', 'хентаи', 'студии'.
+        """
+        import re
+        if not keywords:
+            return False
+        haystack = f"{title or ''} {(username or '').replace('_', ' ')}".strip()
+        if not haystack:
+            return False
+        hay_low = haystack.casefold()
+        for raw_kw in keywords:
+            kw = (raw_kw or "").strip()
+            if not kw:
+                continue
+            if len(kw) <= 3:
+                pattern = rf"(?<![0-9A-Za-zА-Яа-яЁё]){re.escape(kw)}(?![0-9A-Za-zА-Яа-яЁё])"
+                if re.search(pattern, haystack, flags=re.IGNORECASE):
+                    return True
+            else:
+                if kw.casefold() in hay_low:
+                    return True
+        return False
+
     async def _sync_user_subscriptions(self):
-        """Проверяет новые ручные подписки пользователя и добавляет их в базу"""
-        # Проверяем что клиент подключен
+        """Опциональная синхронизация подписок аккаунта строго по ключевым словам из настроек."""
         if not self.is_running or not self.client or not self.client.is_connected():
             return
-        
-        # Ключевые слова для фильтрации каналов (аниме тематика)
-        anime_keywords = [
-            'anime', 'аниме', 'manga', 'манга', 'манхва', 'manhwa', 'webtoon',
-            'otaku', 'отаку', 'waifu', 'вайфу', 'хентай', 'hentai', 'ecchi',
-            'naruto', 'наруто', 'one piece', 'ван пис', 'bleach', 'блич',
-            'attack on titan', 'атака титанов', 'demon slayer', 'клинок',
-            'jojo', 'джоджо', 'dragon ball', 'драгон болл', 'genshin',
-            'chainsaw', 'бензопила', 'jujutsu', 'магическ', 'hunter',
-            'хантер', 'boku no hero', 'hero academia', 'геройская',
-            'tokyo ghoul', 'токийский гуль', 'death note', 'тетрадь смерти',
-            'fullmetal', 'стальной алхимик', 'sword art', 'мастер меча',
-            'spy x family', 'семья шпиона', 'bocchi', 'frieren', 'фрирен',
-            'oshi no ko', 'звездное дитя', 'blue lock', 'блю лок',
-            'dandadan', 'дандадан', 'kaiju', 'кайдзю', 'solo leveling',
-            'поднятие уровня', 'mushoku', 'безработн', 'konosuba', 'коносуба',
-            'overlord', 'оверлорд', 're:zero', 'ре зеро', 'slime', 'слайм',
-            'isekai', 'исекай', 'shonen', 'сёнен', 'seinen', 'сэйнен',
-            'cosplay', 'косплей', 'japan', 'япон', 'kawaii', 'каваи',
-            'senpai', 'сенпай', 'chan', 'чан', 'kun', 'кун', 'sama', 'сама',
-            'neko', 'неко', 'catgirl', 'кошкодевочка', 'kemono', 'кемоно',
-            'yaoi', 'яой', 'yuri', 'юри', 'shoujo', 'сёдзё', 'josei',
-            'light novel', 'ранобэ', 'ranobe', 'visual novel', 'новелла',
-            'dorama', 'дорама', 'k-pop', 'кпоп', 'j-pop', 'джей поп',
-            'аниме арт', 'anime art', 'wallpaper', 'обои'
-        ]
-            
+        if not self.db.get_setting("sync_account_subscriptions", False):
+            return
+
+        target_keywords = self._get_target_keywords()
+        if not target_keywords:
+            return
+
         try:
             from telethon.tl.types import Channel
-            checked = 0
             added = 0
-            
-            async for dialog in self.client.iter_dialogs():
-                if not self.is_running: break
-                # Проверяем подключение в цикле
-                if not self.client.is_connected():
-                    break
-                if isinstance(dialog.entity, Channel):
-                    # Проверяем что это именно канал (broadcast), а не группа
-                    if not getattr(dialog.entity, 'broadcast', False):
-                        continue
-                    
-                    # Для приватных каналов используем ID
-                    if dialog.entity.username:
-                        username = dialog.entity.username.lstrip('@')
-                        # Исключаем ботов (username заканчивается на 'bot')
-                        if username.lower().endswith('bot'):
-                            continue
-                        channel_identifier = f"@{username}"
-                    else:
-                        # Приватный канал без username - пропускаем в синхронизации
-                        # Они добавляются через channels_to_join.txt с оригинальной ссылкой
-                        continue
-                    
-                    if not username: continue
-                    if username.lower().endswith('bot'):
-                        continue
-                    
-                    # Фильтр по ключевым словам (аниме тематика)
-                    channel_title = (dialog.entity.title or '').lower()
-                    channel_username = username.lower()
-                    
-                    is_anime_related = any(
-                        kw in channel_title or kw in channel_username 
-                        for kw in anime_keywords
-                    )
-                    
-                    if not is_anime_related:
-                        continue  # Пропускаем каналы не связанные с аниме
-                    
-                    checked += 1
-                    
-                    # Если канала нет в нашем активном списке
-                    if channel_identifier not in self.active_channels:
-                        # Проверяем, не был ли канал удалён пользователем
-                        if self.db.is_channel_deleted(username):
-                            continue  # Пропускаем удалённые каналы
-                        
-                        # Проверка возможностей
-                        try:
-                            can_comment = False
-                            msgs = await self.client.get_messages(dialog.entity, limit=5)
-                            for m in msgs:
-                                try:
-                                    await self.client(GetDiscussionMessageRequest(peer=dialog.entity, msg_id=m.id))
-                                    can_comment = True
-                                    break
-                                except: continue
-                            
-                            # Получаем минимальное количество подписчиков для каналов из настроек
-                            min_channel_subs = self.db.get_setting("min_channel_subs", 20000)
-                            subs_count = getattr(dialog.entity, 'participants_count', 0)
-                            
-                            # Сохраняем результат (с фильтрацией по подписчикам)
-                            is_new = self.db.add_found_channel(
-                                channel=username,
-                                title=dialog.entity.title,
-                                source="manual_join",
-                                subs=subs_count,
-                                can_comment=can_comment,
-                                min_subs=min_channel_subs
-                            )
-                            
-                            # Пропускаем маленькие каналы (только если известно кол-во сабов)
-                            # Для приватных каналов subs_count может быть None
-                            if subs_count is not None and subs_count > 0 and subs_count < min_channel_subs:
-                                continue
-                            
-                            if can_comment:
-                                self.log(f"✅ Найден аниме-канал: {channel_identifier} ({subs_count} подписчиков)")
-                                self.active_channels.append(channel_identifier)
-                                # Обновляем статус на active явно
-                                self.db.update_channel_status(username, 'active')
-                                added += 1
-                            else:
-                                # self.log(f"ℹ️ {channel_identifier} - комменты закрыты")
-                                pass
-                                
-                        except Exception as e:
-                            pass
-            
-            if added > 0:
-                self.log(f"📥 Синхронизация: добавлено {added} аниме-каналов из ваших подписок")
 
+            async for dialog in self.client.iter_dialogs():
+                if not self.is_running or not self.client.is_connected():
+                    break
+                if not isinstance(dialog.entity, Channel) or not getattr(dialog.entity, "broadcast", False):
+                    continue
+                if not dialog.entity.username:
+                    continue
+
+                username = dialog.entity.username.lstrip("@")
+                if not username or username.lower().endswith("bot"):
+                    continue
+                channel_identifier = f"@{username}"
+
+                if not self._matches_target_keywords(dialog.entity.title or "", username, target_keywords):
+                    continue
+
+                if channel_identifier not in self.active_channels:
+                    if self.db.is_channel_deleted(username):
+                        continue
+                    try:
+                        can_comment = False
+                        msgs = await self.client.get_messages(dialog.entity, limit=5)
+                        for m in msgs:
+                            try:
+                                await self.client(GetDiscussionMessageRequest(peer=dialog.entity, msg_id=m.id))
+                                can_comment = True
+                                break
+                            except Exception:
+                                continue
+
+                        min_channel_subs = self.db.get_setting("min_channel_subs", 20000)
+                        subs_count = getattr(dialog.entity, "participants_count", 0)
+                        if subs_count is not None and subs_count > 0 and subs_count < min_channel_subs:
+                            continue
+
+                        self.db.add_found_channel(
+                            channel=username,
+                            title=dialog.entity.title,
+                            source="manual_join",
+                            subs=subs_count,
+                            can_comment=can_comment,
+                            min_subs=min_channel_subs,
+                        )
+                        if can_comment:
+                            self.log(f"✅ Найден тематический канал из подписок: {channel_identifier} ({subs_count} подписчиков)")
+                            self.active_channels.append(channel_identifier)
+                            self.db.update_channel_status(username, "active")
+                            added += 1
+                    except Exception:
+                        pass
+
+            if added > 0:
+                self.log(f"📥 Синхронизация: добавлено {added} каналов из подписок по вашим тегам")
         except Exception as e:
             self.log(f"❌ Ошибка синхронизации подписок: {e}", "error")
 
@@ -2719,191 +2810,158 @@ class BotWorker:
             pass
 
     async def _extract_links_from_post(self, post, source_channel: str):
-        """Извлекает ссылки на каналы из поста и добавляет в базу"""
+        """Извлекает ссылки на каналы из поста и добавляет в базу строго по ключевым словам из Настроек."""
+        if not self._get_cached_setting("search_enabled", Config.SEARCH_ENABLED):
+            return
+
+        target_keywords = self._get_target_keywords()
+        if not target_keywords:
+            return
+
         import re
-        tg_link_pattern = re.compile(r'(?:t\.me/|@)([a-zA-Z0-9_]{5,32})')
-        # Паттерн для приватных инвайт-ссылок (t.me/+hash или t.me/joinchat/hash)
-        invite_pattern = re.compile(r't\.me/(?:\+|joinchat/)([a-zA-Z0-9_-]+)')
-        stop_words = {'telegram', 'joinchat', 'addstickers', 'bot', 'share', 'proxy', 'socks', 'vote'}
+        from telethon.tl.functions.messages import CheckChatInviteRequest
+        from telethon.tl.types import Channel, ChatInvite, ChatInviteAlready, ChatInvitePeek
+
+        tg_link_pattern = re.compile(r"(?:t\.me/|@)([a-zA-Z0-9_]{5,32})")
+        invite_pattern = re.compile(r"t\.me/(?:\+|joinchat/)([a-zA-Z0-9_-]+)")
+        stop_words = {"telegram", "joinchat", "addstickers", "bot", "share", "proxy", "socks", "vote"}
         found_links = set()
         found_invites = set()
-        
+
         try:
-            # Парсим текст поста
             if post.text:
-                matches = tg_link_pattern.findall(post.text)
-                for m in matches:
+                for m in tg_link_pattern.findall(post.text):
                     if m.lower() not in stop_words:
                         found_links.add(m)
-                # Ищем приватные инвайт-ссылки
-                invite_matches = invite_pattern.findall(post.text)
-                for m in invite_matches:
+                for m in invite_pattern.findall(post.text):
                     found_invites.add(f"+{m}")
-            
-            # Парсим кнопки (реклама часто в кнопках)
+
             if post.reply_markup:
                 try:
                     for row in post.reply_markup.rows:
                         for button in row.buttons:
-                            if hasattr(button, 'url') and button.url:
-                                url_matches = tg_link_pattern.findall(button.url)
-                                for m in url_matches:
+                            btn_url = getattr(button, "url", None)
+                            if btn_url:
+                                for m in tg_link_pattern.findall(btn_url):
                                     if m.lower() not in stop_words:
                                         found_links.add(m)
-                                # Ищем приватные инвайт-ссылки в кнопках
-                                invite_matches = invite_pattern.findall(button.url)
-                                for m in invite_matches:
+                                for m in invite_pattern.findall(btn_url):
                                     found_invites.add(f"+{m}")
-                except: pass
-            
-            # Парсим entities (ссылки в тексте)
+                except Exception:
+                    pass
+
             if post.entities:
                 for ent in post.entities:
-                    if hasattr(ent, 'url') and ent.url:
-                        url_matches = tg_link_pattern.findall(ent.url)
-                        for m in url_matches:
+                    ent_url = getattr(ent, "url", None)
+                    if ent_url:
+                        for m in tg_link_pattern.findall(ent_url):
                             if m.lower() not in stop_words:
                                 found_links.add(m)
-                        # Ищем приватные инвайт-ссылки
-                        invite_matches = invite_pattern.findall(ent.url)
-                        for m in invite_matches:
+                        for m in invite_pattern.findall(ent_url):
                             found_invites.add(f"+{m}")
-            
-            # Обрабатываем приватные инвайт-ссылки
+
+            min_channel_subs = self.db.get_setting("min_channel_subs", 20000)
+
+            # Приватные ссылки: проверяем название через CheckChatInviteRequest БЕЗ слепого вступления
             for invite_hash in found_invites:
                 try:
-                    # Проверяем, не обработан ли уже
                     if self.db.is_invite_processed(self.account_id, invite_hash):
                         continue
-                    
-                    # Пробуем вступить и проверить комменты
-                    try:
-                        hash_clean = invite_hash.lstrip('+')
-                        result = await self.client(ImportChatInviteRequest(hash_clean))
-                        chat = result.chats[0] if result.chats else None
-                        
-                        if chat:
-                            # Проверяем комментарии
-                            can_comment = False
-                            try:
-                                msgs = await self.client.get_messages(chat, limit=3)
-                                for m in msgs:
-                                    try:
-                                        await self.client(GetDiscussionMessageRequest(peer=chat, msg_id=m.id))
-                                        can_comment = True
-                                        break
-                                    except:
-                                        continue
-                            except:
-                                pass
-                            
-                            if can_comment:
-                                # Добавляем в БД
-                                self.db.add_found_channel(
-                                    channel=invite_hash,
-                                    title=chat.title,
-                                    keyword="link",
-                                    source="link",
-                                    can_comment=True,
-                                    min_subs=0
-                                )
-                                self.db.mark_invite_processed(self.account_id, invite_hash, channel_id=chat.id)
-                                self.log(f"🔗 Найден приватный канал с комментами: {invite_hash}")
-                    
-                    except UserAlreadyParticipantError:
-                        # Уже состоим - проверяем комменты
-                        pass
-                    except:
+                    if self.db.is_channel_deleted(invite_hash) or self.db.is_channel_deleted(invite_hash.lstrip("+")):
                         continue
-                    
-                    await asyncio.sleep(2)
-                except:
+
+                    hash_clean = invite_hash.lstrip("+")
+                    invite_info = await self.client(CheckChatInviteRequest(hash_clean))
+                    inv_title = ""
+                    inv_subs = 0
+                    is_broadcast = True
+
+                    if isinstance(invite_info, ChatInvite):
+                        inv_title = invite_info.title or ""
+                        inv_subs = getattr(invite_info, "participants_count", 0) or 0
+                        is_broadcast = bool(getattr(invite_info, "broadcast", True))
+                    elif isinstance(invite_info, (ChatInviteAlready, ChatInvitePeek)):
+                        chat_obj = invite_info.chat
+                        inv_title = getattr(chat_obj, "title", "") or ""
+                        inv_subs = getattr(chat_obj, "participants_count", 0) or 0
+                        is_broadcast = bool(getattr(chat_obj, "broadcast", False))
+                    else:
+                        continue
+
+                    if not is_broadcast:
+                        continue
+                    if inv_subs and inv_subs < min_channel_subs:
+                        continue
+                    if not self._matches_target_keywords(inv_title, "", target_keywords):
+                        continue
+
+                    is_new = self.db.add_found_channel(
+                        channel=invite_hash,
+                        title=inv_title or invite_hash,
+                        keyword="link",
+                        source=f"ad_from_{source_channel}",
+                        subs=inv_subs,
+                        can_comment=True,
+                        min_subs=min_channel_subs,
+                    )
+                    if is_new:
+                        self.log(f"🔗 Найден тематический приватный канал: {inv_title} ({invite_hash})")
+                    await asyncio.sleep(1)
+                except Exception:
                     continue
-            
-            # Добавляем найденные публичные каналы в базу
-            min_channel_subs = self.db.get_setting("min_channel_subs", 20000)
-            
+
+            # Публичные каналы: фильтруем строго по тегам из Настроек
             for link in found_links:
                 try:
-                    # Исключаем ботов
-                    if link.lower().endswith('bot'):
+                    clean_link = link.lstrip("@")
+                    if clean_link.lower().endswith("bot"):
                         continue
-                    
-                    # Проверяем что это канал
-                    from telethon.tl.types import Channel
-                    peer = await self.client.get_entity(link)
-                    if not isinstance(peer, Channel):
+                    if self.db.is_channel_deleted(clean_link):
                         continue
-                    
-                    # Проверяем что это broadcast канал, а не группа
-                    if not getattr(peer, 'broadcast', False):
+
+                    peer = await self.client.get_entity(clean_link)
+                    if not isinstance(peer, Channel) or not getattr(peer, "broadcast", False):
                         continue
-                    
-                    subs_count = getattr(peer, 'participants_count', 0)
-                    
-                    # Пропускаем маленькие каналы (только если известно кол-во сабов)
-                    # Для приватных каналов subs_count может быть None
+
+                    subs_count = getattr(peer, "participants_count", 0)
                     if subs_count is not None and subs_count > 0 and subs_count < min_channel_subs:
                         continue
-                    
-                    # Фильтр по ключевым словам (аниме тематика)
-                    anime_keywords = [
-                        'anime', 'аниме', 'manga', 'манга', 'манхва', 'manhwa',
-                        'otaku', 'отаку', 'waifu', 'naruto', 'наруто', 'one piece',
-                        'bleach', 'attack on titan', 'demon slayer', 'клинок',
-                        'jojo', 'dragon ball', 'genshin', 'chainsaw', 'бензопила',
-                        'jujutsu', 'hunter', 'хантер', 'hero academia', 'геройская',
-                        'tokyo ghoul', 'death note', 'fullmetal', 'sword art',
-                        'spy x family', 'frieren', 'фрирен', 'blue lock', 'dandadan',
-                        'solo leveling', 'mushoku', 'konosuba', 'overlord', 're:zero',
-                        'isekai', 'исекай', 'cosplay', 'косплей', 'japan', 'япон',
-                        'kawaii', 'neko', 'неко', 'yaoi', 'яой', 'yuri', 'юри',
-                        'ranobe', 'ранобэ', 'novel', 'новелла', 'dorama', 'дорама',
-                        'wallpaper', 'обои', 'art', 'арт'
-                    ]
-                    
-                    channel_title = (getattr(peer, 'title', '') or '').lower()
-                    channel_username = link.lower()
-                    
-                    is_anime_related = any(
-                        kw in channel_title or kw in channel_username 
-                        for kw in anime_keywords
-                    )
-                    
-                    if not is_anime_related:
-                        continue  # Пропускаем каналы не связанные с аниме
-                    
-                    # Проверяем, не был ли канал удалён пользователем
-                    if self.db.is_channel_deleted(link.lstrip('@')):
-                        continue  # Пропускаем удалённые каналы
-                    
-                    # Проверяем комментарии
+
+                    channel_title = getattr(peer, "title", "") or ""
+                    if not self._matches_target_keywords(channel_title, clean_link, target_keywords):
+                        continue
+
                     can_comment = False
                     try:
-                        await self.client(GetDiscussionMessageRequest(peer=peer, msg_id=post.id))
-                        can_comment = True
-                    except:
+                        msgs = await self.client.get_messages(peer, limit=3)
+                        for m in msgs:
+                            try:
+                                await self.client(GetDiscussionMessageRequest(peer=peer, msg_id=m.id))
+                                can_comment = True
+                                break
+                            except Exception:
+                                continue
+                    except Exception:
                         pass
-                    
-                    # Добавляем в базу
+
+                    if not can_comment:
+                        continue
+
                     is_new = self.db.add_found_channel(
-                        channel=link.lstrip('@'),
-                        title=getattr(peer, 'title', link),
+                        channel=clean_link,
+                        title=channel_title or clean_link,
                         source=f"ad_from_{source_channel}",
                         subs=subs_count,
                         can_comment=can_comment,
-                        min_subs=min_channel_subs
+                        min_subs=min_channel_subs,
                     )
-                    
-                    if can_comment and is_new:
-                        self.log(f"🔗 Найден канал из рекламы: @{link} ({subs_count} подписчиков)")
-                    
-                    await asyncio.sleep(1)  # Небольшая задержка
-                except:
+                    if is_new:
+                        self.log(f"🔗 Найден тематический канал из поста: @{clean_link} ({subs_count} подписчиков)")
+                    await asyncio.sleep(1)
+                except Exception:
                     continue
-                    
-        except Exception as e:
-            pass  # Не критичная ошибка
+        except Exception:
+            pass
 
     # ==================================================================
     # === Helpers для трёх тоглов поведения =============================

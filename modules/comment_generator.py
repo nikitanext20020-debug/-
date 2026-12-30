@@ -8,6 +8,12 @@ import random
 from typing import Optional
 from config import Config
 from utils.async_http import AsyncHTTPClient, get_http_client
+from utils.ai_provider import (
+    resolve_ai_settings,
+    send_chat_completion,
+    extract_api_error,
+    extract_choice_text,
+)
 
 
 def _finalize_comment(content: str, max_words: int) -> str:
@@ -76,17 +82,21 @@ class CommentGenerator:
         # Воркер читает её, чтобы показать понятную ошибку в панели логов.
         self.last_error: str = ""
     
+    def _get_ai_config(self) -> dict:
+        if self.db:
+            cfg = resolve_ai_settings(self.db)
+            if not cfg["api_key"] and self._api_key_override:
+                cfg = resolve_ai_settings(self.db, api_key_override=self._api_key_override)
+            return cfg
+        return resolve_ai_settings(None, api_key_override=self._api_key_override)
+
     def _get_api_key(self) -> str:
         """Получает актуальный API ключ (из БД или конфига)"""
-        if self.db:
-            return self.db.get_setting("gemini_api_key", Config.GEMINI_API_KEY) or Config.GEMINI_API_KEY
-        return self._api_key_override or Config.GEMINI_API_KEY
+        return self._get_ai_config()["api_key"]
     
     def _get_model(self) -> str:
         """Получает актуальную модель (из БД или конфига)"""
-        if self.db:
-            return self.db.get_setting("gemini_model", Config.GEMINI_MODEL) or Config.GEMINI_MODEL
-        return Config.GEMINI_MODEL
+        return self._get_ai_config()["model"]
 
     def _get_max_tokens(self) -> int:
         """
@@ -105,15 +115,11 @@ class CommentGenerator:
     
     def _get_headers(self) -> dict:
         """Получает заголовки с актуальным API ключом"""
-        return {
-            "Authorization": f"Bearer {self._get_api_key()}",
-            "Content-Type": "application/json"
-        }
+        return self._get_ai_config()["headers"]
     
     def _get_endpoint(self) -> str:
         """Получает endpoint API"""
-        base_url = Config.GEMINI_BASE_URL.rstrip('/')
-        return f"{base_url}/chat/completions"
+        return self._get_ai_config()["chat_endpoint"]
     
     def _get_http_client(self) -> AsyncHTTPClient:
         """Получает HTTP клиент (создаёт если нужно)"""
@@ -154,9 +160,9 @@ class CommentGenerator:
         """
         self.last_error = ""
         try:
-            # Проверяем наличие API ключа заранее — самая частая причина "пустого" ответа
-            if not (self._get_api_key() or "").strip():
-                self.last_error = "не задан AI API ключ (Настройки → AI API ключ)"
+            cfg = self._get_ai_config()
+            if cfg["requires_key"] and not cfg["api_key"]:
+                self.last_error = "не задан AI API ключ (Настройки → Нейросеть → API ключ)"
                 return ""
 
             messages = []
@@ -171,40 +177,55 @@ class CommentGenerator:
             else:
                 user_text_prompt = "Напиши комментарий к этому изображению/посту (текста нет)."
 
-            user_content = [{"type": "text", "text": user_text_prompt}]
-
-            # Обработка изображения (Vision)
+            # Обработка изображения (Vision): multipart только при наличии картинки, иначе чистая строка
             if image_bytes and Config.SUPPORT_IMAGES:
                 b64_image = base64.b64encode(image_bytes).decode('utf-8')
                 image_url = f"data:image/jpeg;base64,{b64_image}"
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": image_url}
-                })
+                user_content = [
+                    {"type": "text", "text": user_text_prompt},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ]
+            else:
+                user_content = user_text_prompt
 
             messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": user_content})
 
-            payload = {
-                "model": self._get_model(),
-                "messages": messages,
-                "max_tokens": self._get_max_tokens(),
-                "temperature": Config.COMMENT_TEMPERATURE
-            }
-
             client = self._get_http_client()
-            response = await client.post(self._get_endpoint(), json_data=payload, headers=self._get_headers())
+            response, content, err_detail = await send_chat_completion(
+                client,
+                endpoint=cfg["chat_endpoint"],
+                headers=cfg["headers"],
+                model=cfg["model"],
+                messages=messages,
+                max_tokens=self._get_max_tokens(),
+                temperature=Config.COMMENT_TEMPERATURE,
+            )
+
+            # Fallback для текстовых моделей (например DeepSeek), если пост содержит и картинку, и текст
+            if not response.success and image_bytes and post_text.strip() and response.status in (400, 422):
+                text_only_messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_text_prompt},
+                ]
+                response, content, err_detail = await send_chat_completion(
+                    client,
+                    endpoint=cfg["chat_endpoint"],
+                    headers=cfg["headers"],
+                    model=cfg["model"],
+                    messages=text_only_messages,
+                    max_tokens=self._get_max_tokens(),
+                    temperature=Config.COMMENT_TEMPERATURE,
+                )
             
-            if response.success and isinstance(response.data, dict):
-                content = response.data.get('choices', [{}])[0].get('message', {}).get('content', '')
+            if response.success:
                 comment = _finalize_comment(content, Config.COMMENT_MAX_WORDS)
                 
                 if not comment:
                     self.last_error = "модель вернула пустой ответ (возможно, сработал фильтр контента)"
                 return comment if comment else ""  # Пустая строка вместо fallback
             else:
-                # Пытаемся вытащить понятное сообщение об ошибке API
-                detail = self._extract_api_error(response.data)
+                detail = err_detail or self._extract_api_error(response.data)
                 self.last_error = f"API {response.status}: {detail}"
                 print(f"Ошибка API ({response.status}): {response.data}")
                 return ""  # Не отправляем шаблонные комментарии
@@ -250,8 +271,9 @@ class CommentGenerator:
         try:
             import requests
 
-            if not (self._get_api_key() or "").strip():
-                self.last_error = "не задан AI API ключ (Настройки → AI API ключ)"
+            cfg = self._get_ai_config()
+            if cfg["requires_key"] and not cfg["api_key"]:
+                self.last_error = "не задан AI API ключ (Настройки → Нейросеть → API ключ)"
                 return ""
 
             messages = []
@@ -266,37 +288,36 @@ class CommentGenerator:
             else:
                 user_text_prompt = "Напиши комментарий к этому изображению/посту (текста нет)."
 
-            user_content = [{"type": "text", "text": user_text_prompt}]
-
-            # Обработка изображения (Vision)
             if image_bytes and Config.SUPPORT_IMAGES:
                 b64_image = base64.b64encode(image_bytes).decode('utf-8')
                 image_url = f"data:image/jpeg;base64,{b64_image}"
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": image_url}
-                })
+                user_content = [
+                    {"type": "text", "text": user_text_prompt},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ]
+            else:
+                user_content = user_text_prompt
 
             messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": user_content})
 
             payload = {
-                "model": self._get_model(),
+                "model": cfg["model"],
                 "messages": messages,
                 "max_tokens": self._get_max_tokens(),
                 "temperature": Config.COMMENT_TEMPERATURE
             }
 
             response = requests.post(
-                self._get_endpoint(),
+                cfg["chat_endpoint"],
                 json=payload,
-                headers=self._get_headers(),
+                headers=cfg["headers"],
                 timeout=30
             )
             
             if response.status_code == 200:
                 data = response.json()
-                content = data.get('choices', [{}])[0].get('message', {}).get('content', '')
+                content = extract_choice_text(data)
                 comment = _finalize_comment(content, Config.COMMENT_MAX_WORDS)
                 
                 if not comment:

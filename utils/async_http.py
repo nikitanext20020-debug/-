@@ -84,13 +84,14 @@ class AsyncHTTPClient:
         
         for attempt in range(self.max_retries + 1):
             try:
+                use_ssl = self._ssl_context if str(url).lower().startswith("https://") else False
                 async with session.request(
                     method,
                     url,
                     headers=headers,
                     json=json_data,
                     data=data,
-                    ssl=self._ssl_context,  # SSL через запрос, не через connector
+                    ssl=use_ssl,  # SSL только для HTTPS, чтобы локальные HTTP (Ollama/LM Studio) работали
                     **kwargs
                 ) as response:
                     # Пытаемся получить JSON, если не получается - текст

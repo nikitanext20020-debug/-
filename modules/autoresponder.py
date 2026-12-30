@@ -7,6 +7,7 @@ from telethon.tl.types import User, Chat, Channel
 from config import Config
 from utils.database import Database
 from utils.async_http import get_http_client, AsyncHTTPClient
+from utils.ai_provider import resolve_ai_settings, send_chat_completion
 
 
 class AutoResponder:
@@ -24,29 +25,29 @@ class AutoResponder:
         self.chat_last_message_time = {}  # Время последнего сообщения в чате
         self._http_client: Optional[AsyncHTTPClient] = None
 
+    def _get_ai_config(self) -> dict:
+        if self.db:
+            cfg = resolve_ai_settings(self.db)
+            if not cfg["api_key"] and self._api_key_override:
+                cfg = resolve_ai_settings(self.db, api_key_override=self._api_key_override)
+            return cfg
+        return resolve_ai_settings(None, api_key_override=self._api_key_override)
+
     def _get_api_key(self) -> str:
         """Получает актуальный API ключ (из БД или конфига)"""
-        if self.db:
-            return self.db.get_setting("gemini_api_key", Config.GEMINI_API_KEY) or Config.GEMINI_API_KEY
-        return self._api_key_override or Config.GEMINI_API_KEY
+        return self._get_ai_config()["api_key"]
     
     def _get_model(self) -> str:
         """Получает актуальную модель (из БД или конфига)"""
-        if self.db:
-            return self.db.get_setting("gemini_model", Config.GEMINI_MODEL) or Config.GEMINI_MODEL
-        return Config.GEMINI_MODEL
+        return self._get_ai_config()["model"]
     
     def _get_headers(self) -> dict:
         """Получает заголовки с актуальным API ключом"""
-        return {
-            "Authorization": f"Bearer {self._get_api_key()}",
-            "Content-Type": "application/json"
-        }
+        return self._get_ai_config()["headers"]
     
     def _get_endpoint(self) -> str:
         """Получает endpoint API"""
-        base_url = Config.GEMINI_BASE_URL.rstrip('/')
-        return f"{base_url}/chat/completions"
+        return self._get_ai_config()["chat_endpoint"]
 
     async def init(self):
         """Асинхронная инициализация данных из Telegram и проверка нейросети"""
@@ -62,27 +63,23 @@ class AutoResponder:
         try:
             print("🧠 Проверка нейросети...")
             
-            payload = {
-                "model": self._get_model(),
-                "messages": [{"role": "user", "content": "Say 'OK'"}],
-                "max_tokens": 5
-            }
-            
-            # Асинхронный вызов через AsyncHTTPClient
-            response = await self._http_client.post(
-                self._get_endpoint(), 
-                json_data=payload, 
-                headers=self._get_headers()
+            cfg = self._get_ai_config()
+            response, text, err = await send_chat_completion(
+                self._http_client,
+                endpoint=cfg["chat_endpoint"],
+                headers=cfg["headers"],
+                model=cfg["model"],
+                messages=[{"role": "user", "content": "Say 'OK'"}],
+                max_tokens=32,
             )
             
             if response.success:
-                text = response.data['choices'][0]['message']['content'].strip()
-                msg = f"✅ Нейросеть работает! Тест: {text}"
+                msg = f"✅ Нейросеть работает ({cfg['provider_name']} / {cfg['model']})! Тест: {text}"
                 print(msg)
                 if self.account_id:
                     self.db.add_log(self.account_id, "info", msg)
             else:
-                raise Exception(f"HTTP {response.status}: {response.data}")
+                raise Exception(f"HTTP {response.status}: {err or response.data}")
 
         except Exception as e:
             err_msg = f"❌ Нейросеть НЕ работает: {e}"
@@ -108,11 +105,13 @@ class AutoResponder:
                     if match:
                         self.channel_link = f"@{match.group(1)}"
                         break
-            if not self.channel_link:
-                self.channel_link = "@your_anime_channel"
+            if not self.channel_link and self.db and self.account_id:
+                acc = self.db.get_account(self.account_id) or {}
+                owned = (acc.get("owned_channel") or "").strip()
+                if owned:
+                    self.channel_link = owned if owned.startswith(("@", "http", "t.me/")) else f"@{owned}"
         except Exception as e:
             print(f"Ошибка при загрузке ссылки на канал: {e}")
-            self.channel_link = "@your_anime_channel"
     
     async def _load_bot_username(self):
         """Загружает username бота (Асинхронно)"""
@@ -172,7 +171,7 @@ class AutoResponder:
                 system_instruction += "\nВАЖНО: Включи режим игривого флирта. Твои ответы должны быть с легким сексуальным подтекстом, но не пошлыми. Используй смайлики, намеки.\n"
             
             msg_count = self.db.get_message_count(user_id)
-            if msg_count >= Config.AUTORESPONDER_MIN_MESSAGES_BEFORE_PROMOTE:
+            if self.channel_link and msg_count >= Config.AUTORESPONDER_MIN_MESSAGES_BEFORE_PROMOTE:
                 system_instruction += f"\n(ВАЖНО: Пора ненавязчиво упомянуть мой канал: {self.channel_link})"
 
             messages = [{"role": "system", "content": system_instruction}]
@@ -183,28 +182,25 @@ class AutoResponder:
             
             messages.append({"role": "user", "content": user_message})
 
-            payload = {
-                "model": self._get_model(),
-                "messages": messages,
-                "max_tokens": 70,
-                "temperature": 0.8
-            }
-
-            response = await self._http_client.post(
-                self._get_endpoint(), 
-                json_data=payload, 
-                headers=self._get_headers()
+            cfg = self._get_ai_config()
+            response, reply, err = await send_chat_completion(
+                self._http_client,
+                endpoint=cfg["chat_endpoint"],
+                headers=cfg["headers"],
+                model=cfg["model"],
+                messages=messages,
+                max_tokens=120,
+                temperature=0.8,
             )
             
             if response.success:
-                reply = response.data['choices'][0]['message']['content'].strip()
-                reply = reply.replace('"', '').replace("'", "")
-                
-                self.db.save_message(user_id, 'user', user_message)
-                self.db.save_message(user_id, 'assistant', reply)
+                reply = (reply or "").replace('"', '').replace("'", "").strip()
+                if reply:
+                    self.db.save_message(user_id, 'user', user_message)
+                    self.db.save_message(user_id, 'assistant', reply)
                 return reply
             else:
-                self._log(f"❌ Ошибка API Gemini ({response.status}): {response.data}", "error")
+                self._log(f"❌ Ошибка AI API ({response.status}): {err or response.data}", "error")
                 return ""  # Не отвечаем при ошибке API
 
         except Exception as e:
@@ -254,25 +250,22 @@ class AutoResponder:
                 {"role": "user", "content": chat_context}
             ]
 
-            payload = {
-                "model": self._get_model(),
-                "messages": messages,
-                "max_tokens": 50,  # Короткие ответы для чатов
-                "temperature": 0.9  # Больше разнообразия
-            }
-
-            response = await self._http_client.post(
-                self._get_endpoint(), 
-                json_data=payload, 
-                headers=self._get_headers()
+            cfg = self._get_ai_config()
+            response, reply, err = await send_chat_completion(
+                self._http_client,
+                endpoint=cfg["chat_endpoint"],
+                headers=cfg["headers"],
+                model=cfg["model"],
+                messages=messages,
+                max_tokens=100,
+                temperature=0.9,
             )
             
             if response.success:
-                reply = response.data['choices'][0]['message']['content'].strip()
-                reply = reply.replace('"', '').replace("'", "")
+                reply = (reply or "").replace('"', '').replace("'", "").strip()
                 return reply
             else:
-                self._log(f"❌ Ошибка API для чата ({response.status}): {response.data}", "error")
+                self._log(f"❌ Ошибка API для чата ({response.status}): {err or response.data}", "error")
                 return ""
 
         except Exception as e:
