@@ -1080,6 +1080,45 @@ async def import_sessions_bulk(
     return {"total": len(files), "success": success_count, "results": results}
 
 
+@app.get("/accounts/{acc_id}/avatar")
+async def account_avatar(acc_id: int):
+    """Serve a private thumbnail without fetching the full profile or starting a worker."""
+    if not db.get_account(acc_id):
+        raise HTTPException(status_code=404, detail="Аккаунт не найден")
+    cached = db.get_avatar(acc_id)
+    photo = cached["jpeg"] if cached else None
+    worker = workers.get(acc_id)
+    if worker and worker.is_running and (not cached or time.time() - cached["checked_at"] >= 300):
+        async def fetch_thumbnail():
+            me = await worker.client.get_me()
+            if me is None:
+                raise RuntimeError("Telegram profile unavailable")
+            photo_id = str(getattr(me.photo, "photo_id", "") or "")
+            if not photo_id:
+                return "", None
+            if cached and cached["photo_id"] == photo_id:
+                return photo_id, cached["jpeg"]
+            data = await worker.client.download_profile_photo(me, bytes, download_big=False)
+            if not data or len(data) > 512 * 1024:
+                raise ValueError("Invalid thumbnail")
+            return photo_id, data
+
+        task = fetch_thumbnail()
+        try:
+            future = worker.run_task(task)
+            if future is None:
+                task.close()
+            else:
+                key, jpeg = await asyncio.wait_for(asyncio.wrap_future(future), timeout=10)
+                if workers.get(acc_id) is worker:
+                    db.cache_avatar(acc_id, key, jpeg)
+                    photo = jpeg
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Avatar %s: %s", acc_id, type(exc).__name__)
+    src = "data:image/jpeg;base64," + base64.b64encode(photo).decode() if photo else None
+    return JSONResponse({"avatar": src}, headers={"Cache-Control": "private, no-store"})
+
+
 @app.get("/accounts/{acc_id}/profile")
 async def get_account_profile(acc_id: int):
     """Получает профиль аккаунта из Telegram (имя, фото, био)"""
@@ -1224,6 +1263,7 @@ async def update_account_profile(acc_id: int, data: ProfileUpdate):
                         print(f"[Profile] Установка фото профиля...")
                         await worker.client(UploadProfilePhotoRequest(file=uploaded_file))
                         
+                        db.invalidate_avatar(acc_id)
                         results['avatar'] = "✅ Аватар обновлен"
                         print(f"[Profile] ✅ Аватар успешно обновлен")
                     except Exception as e:
@@ -2855,6 +2895,8 @@ async def bulk_update_profiles(data: BulkProfileUpdate):
             
             if future:
                 update_results = future.result(timeout=60)
+                if update_results.get("avatar"):
+                    db.invalidate_avatar(acc_id)
                 results[acc_id] = {"status": "success", "results": update_results}
             else:
                 coro.close()

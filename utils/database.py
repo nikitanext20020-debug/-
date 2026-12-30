@@ -142,6 +142,14 @@ class Database:
                 )
             ''')
             
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS account_avatars (
+                    account_id INTEGER PRIMARY KEY,
+                    photo_id TEXT NOT NULL,
+                    jpeg BLOB,
+                    checked_at INTEGER NOT NULL
+                )
+            """)
             # Таблица прокси
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS proxies (
@@ -1194,6 +1202,7 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             # Удаляем аккаунт
+            cursor.execute("DELETE FROM account_avatars WHERE account_id = ?", (account_id,))
             cursor.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             # Удаляем связанные данные
             cursor.execute("DELETE FROM processed_posts WHERE account_id = ?", (account_id,))
@@ -2148,13 +2157,18 @@ class Database:
             yesterday = (now - timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S')
             today_date = now.strftime('%Y-%m-%d')
             
-            # Комментарии за 24 часа
+            # 24 rolling one-hour buckets, using the same Moscow timestamps as sent_comments.
             cursor.execute("""
-                SELECT COUNT(*) FROM sent_comments 
-                WHERE sent_at >= ?
-            """, (yesterday,))
-            comments_24h = cursor.fetchone()[0]
-            
+                SELECT CAST((strftime('%s', sent_at) - strftime('%s', ?)) / 3600 AS INTEGER), COUNT(*)
+                FROM sent_comments WHERE sent_at >= ? AND sent_at <= ?
+                GROUP BY 1
+            """, (yesterday, yesterday, now.strftime('%Y-%m-%d %H:%M:%S')))
+            hourly = [0] * 24
+            for bucket, count in cursor.fetchall():
+                if bucket is not None:
+                    hourly[min(23, bucket)] += count
+            comments_24h = sum(hourly)
+
             # Успешные комментарии за сегодня из daily_stats
             cursor.execute("""
                 SELECT COALESCE(SUM(success_count), 0) FROM daily_stats 
@@ -2201,6 +2215,9 @@ class Database:
             accounts_activity = [{"account_id": row[0], "comments": row[1]} for row in cursor.fetchall()]
             
             return {
+                "total_channels": cursor.execute("SELECT COUNT(*) FROM found_channels").fetchone()[0],
+                "hourly": hourly,
+                "hourly_start": yesterday,
                 "comments_24h": comments_24h,
                 "success_today": success_today,
                 "errors_today": errors_today,
@@ -3079,6 +3096,25 @@ class Database:
                 (channel if channel else None, account_id)
             )
             conn.commit()  # ✅ COMMIT!
+
+    def get_avatar(self, account_id: int):
+        with self.get_connection() as conn:
+            return conn.execute(
+                "SELECT photo_id, jpeg, checked_at FROM account_avatars WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+
+    def cache_avatar(self, account_id: int, photo_id: str, jpeg: Optional[bytes]):
+        with self.get_connection() as conn:
+            # A download can finish after the account has been removed.
+            conn.execute("""
+                INSERT OR REPLACE INTO account_avatars(account_id, photo_id, jpeg, checked_at)
+                SELECT id, ?, ?, ? FROM accounts WHERE id = ?
+            """, (photo_id, jpeg, int(time.time()), account_id))
+
+    def invalidate_avatar(self, account_id: int):
+        with self.get_connection() as conn:
+            conn.execute("DELETE FROM account_avatars WHERE account_id = ?", (account_id,))
 
     def get_account_display_name(self, account_id: int) -> str:
         """Возвращает display name (Имя @username) или телефон"""

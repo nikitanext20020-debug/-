@@ -112,12 +112,169 @@ Login.form.addEventListener('submit', async (e) => {
   }
 });
 
+const searchBox = document.getElementById('account-search');
+const menuToggle = document.querySelector('.menu-toggle');
+const moreActions = document.querySelector('.more-actions');
+function setMenu(open) {
+  document.body.classList.toggle('nav-open', open);
+  menuToggle.setAttribute('aria-expanded', String(open));
+}
+menuToggle.onclick = () => setMenu(!document.body.classList.contains('nav-open'));
+document.querySelector('.nav-shade').onclick = () => setMenu(false);
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    moreActions.open = false;
+    setMenu(false);
+  }
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey &&
+      !e.target.matches('input,textarea,select,[contenteditable]') &&
+      !document.querySelector('.login-overlay:not(.hidden),.modal:not(.hidden)')) {
+    e.preventDefault();
+    searchBox.focus();
+  }
+});
+document.addEventListener('click', e => {
+  if (!moreActions.contains(e.target) || e.target.closest('.action-menu button')) moreActions.open = false;
+});
+function accountName(a) {
+  return a.first_name || (a.display_name && a.display_name !== 'Unknown' && a.display_name !== a.phone
+    ? a.display_name : a.username || a.session_name || a.phone || 'Аккаунт');
+}
+function applySearch() {
+  const q = searchBox.value.trim().toLowerCase();
+  const digits = q.replace(/\D/g, '');
+  const visible = new Set(Accounts.data.filter(a =>
+    [a.display_name, a.first_name, a.username, a.session_name, a.phone].some(v => String(v || '').toLowerCase().includes(q)) ||
+    (digits && /^[\d +()-]+$/.test(q) && String(a.phone || '').replace(/\D/g, '').includes(digits))
+  ).map(a => a.id));
+  document.querySelectorAll('.account-card[data-account-id]').forEach(card => {
+    card.classList.toggle('hidden', !visible.has(+card.dataset.accountId));
+  });
+  const result = document.getElementById('account-filter-summary');
+  result.classList.toggle('hidden', !q || !Accounts.data.length);
+  result.textContent = visible.size ? 'Найдено: ' + visible.size : 'Ничего не найдено. Попробуйте другое имя или номер.';
+}
+searchBox.addEventListener('input', () => {
+  if (!document.getElementById('tab-accounts').classList.contains('active')) gotoTab('accounts');
+  applySearch();
+});
+
+// Never put the dashboard token or Telegram photos in a public URL.
+const Avatars = {
+  entries: new Map(),
+  html(a) {
+    const name = accountName(a);
+    const initials = name.trim().split(/\s+/).slice(0, 2).map(w => [...w][0]).join('').toUpperCase();
+    return `<span class="avatar tone-${a.id % 5}" data-avatar="${a.id}" aria-hidden="true">${escape(initials || '?')}</span>`;
+  },
+  paint(id, source) {
+    if (!source) return;
+    document.querySelectorAll(`[data-avatar="${id}"]`).forEach(el => {
+      if (el.querySelector('img')?.src === source) return;
+      const img = new Image();
+      img.alt = '';
+      img.onerror = () => img.remove();
+      img.onload = () => {
+        if (el.isConnected && this.entries.get(id)?.src === source) {
+          el.querySelector('img')?.remove();
+          el.append(img);
+        }
+      };
+      img.src = source;
+    });
+  },
+  refresh(accounts) {
+    const ids = new Set(accounts.map(a => a.id));
+    for (const id of this.entries.keys()) if (!ids.has(id)) this.entries.delete(id);
+    for (const a of accounts) {
+      const old = this.entries.get(a.id);
+      this.paint(a.id, old?.src);
+      if (old && (old.loading || (old.running === a.is_running && Date.now() < old.until))) continue;
+      const entry = { loading: true, running: a.is_running, src: old?.src };
+      this.entries.set(a.id, entry);
+      API.get(`/accounts/${a.id}/avatar`).then(({ avatar }) => {
+        if (this.entries.get(a.id) !== entry) return;
+        entry.src = avatar;
+        entry.until = Date.now() + 300000;
+        if (avatar) this.paint(a.id, avatar);
+        else document.querySelectorAll(`[data-avatar="${a.id}"] img`).forEach(img => img.remove());
+      }).catch(() => { entry.until = Date.now() + 30000; })
+        .finally(() => { entry.loading = false; });
+    }
+  },
+};
+function showProfiles(accounts) {
+  const quick = document.getElementById('quick-profile');
+  const a = accounts.find(x => x.is_running) || accounts[0];
+  quick.setAttribute('aria-label', a?.is_running ? 'Открыть профиль: ' + accountName(a) : 'Все аккаунты');
+  quick.innerHTML = a ? `${Avatars.html(a)}<span><b>${escape(accountName(a))}</b><small>${escape(a.username ? '@' + a.username : a.phone)}</small></span>` : 'Аккаунты';
+  quick.title = a?.is_running ? 'Открыть профиль: ' + accountName(a) : 'Все аккаунты';
+  quick.onclick = () => a?.is_running ? Accounts.action('profile', a.id) : gotoTab('accounts');
+  Avatars.refresh(accounts);
+}
+
+const Activity = {
+  hours: 24,
+  data: null,
+  render() {
+    const chart = document.getElementById('activity-chart');
+    const total = document.getElementById('dash-comments-24h');
+    const s = this.data;
+    const values = s?.hourly?.slice(-this.hours);
+    if (!values?.length) {
+      total.textContent = this.hours === 24 && s ? s.comments_24h ?? '—' : '—';
+      chart.textContent = 'График недоступен';
+      return;
+    }
+    const sum = values.reduce((n, count) => n + count, 0);
+    total.textContent = sum.toLocaleString('ru-RU');
+    const start = new Date(s.hourly_start.replace(' ', 'T') + 'Z').getTime() + (24 - this.hours) * 3600000;
+    const time = i => new Date(start + i * 3600000).toISOString().slice(11, 16);
+    const peak = Math.max(...values);
+    const top = Math.max(4, Math.ceil(peak / 4) * 4);
+    chart.innerHTML = `<div class="y-axis">${[4,3,2,1,0].map(i => `<span>${i * top / 4}</span>`).join('')}</div>
+      <div class="plot">${values.map((n, i) => {
+        const label = `${time(i)}–${time(i + 1)} МСК · ${n}`;
+        return `<div class="bar-slot" title="${label}" aria-label="${label}" role="img">
+          <i class="${n && n === peak ? 'peak' : ''}" style="height:${n / top * 100}%"></i>
+          ${i % (this.hours / 6) === 0 ? `<span>${time(i)}</span>` : ''}
+        </div>`;
+      }).join('')}${sum ? '' : '<span class="no-activity">Пока нет активности</span>'}</div>`;
+  },
+};
+document.querySelectorAll('[data-hours]').forEach(btn => btn.onclick = () => {
+  Activity.hours = Number(btn.dataset.hours);
+  document.querySelectorAll('[data-hours]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+  Activity.render();
+});
+const criticalStates = { banned: 'Заблокирован', deactivated: 'Деактивирован', frozen: 'Заморожен', spamblock: 'Антиспам' };
+function restricted(a) {
+  return Object.hasOwn(criticalStates, a.status) || a.comment_blocked || a.comment_status === 'restricted';
+}
+function updateBalance(accounts) {
+  const total = accounts.length;
+  const blocked = accounts.filter(restricted).length;
+  const active = accounts.filter(a => a.is_running && !restricted(a)).length;
+  const stopped = total - active - blocked;
+  document.getElementById('dash-accounts').textContent = total;
+  document.getElementById('dash-running').textContent = active;
+  document.getElementById('dash-stopped').textContent = stopped;
+  document.getElementById('dash-blocked').textContent = blocked;
+  const ring = document.querySelector('.ring');
+  ring.classList.toggle('no-accounts', !total);
+  ring.style.setProperty('--running', 100 * active / (total || 1) + '%');
+  ring.style.setProperty('--available', total ? 100 * (active + stopped) / total + '%' : '100%');
+}
+
 // ============ TABS ============
 document.querySelectorAll('.tab').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
     document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
+    setMenu(false);
+    window.scrollTo(0, 0);
+    if (btn.dataset.tab !== 'accounts') searchBox.value = '';
     const id = 'tab-' + btn.dataset.tab;
     document.getElementById(id).classList.add('active');
     if (btn.dataset.tab === 'dashboard') Dashboard.refresh();
@@ -160,12 +317,17 @@ const Accounts = {
     document.getElementById('m-accounts').textContent = this.data.length;
     document.getElementById('m-running').textContent =
       this.data.filter(a => a.is_running).length;
+    document.getElementById('m-restricted').textContent = this.data.filter(restricted).length;
 
     if (!this.data.length) {
+      showProfiles([]);
+      applySearch();
       grid.innerHTML = `<div class="empty">Нет аккаунтов. Импортируйте .session-файл.</div>`;
       return;
     }
     grid.innerHTML = this.data.map(a => this.renderCard(a)).join('');
+    applySearch();
+    showProfiles(this.data);
     grid.querySelectorAll('[data-act]').forEach(b => {
       b.addEventListener('click', () => this.action(b.dataset.act, +b.dataset.id));
     });
@@ -220,6 +382,7 @@ const Accounts = {
     const statusLabel = isCriticalStatus
       ? (criticalLabel[a.status] || a.status)
       : (commentsBlocked ? 'Комментарии ограничены' : (a.is_running ? 'Работает' : 'Остановлен'));
+    const health = { healthy: 'В норме', paused: 'Пауза', rate_limited: 'Лимит', unknown: 'Нет данных' };
     const stats = a.stats || {};
     const comments = stats.comments || 0;
     const banned = a.banned_channels_count || 0;
@@ -257,10 +420,11 @@ const Accounts = {
     return `
       <div class="account-card ${a.is_running ? 'running' : ''}" data-account-id="${a.id}">
         <div class="account-card-head">
-          <div>
-            <div class="account-name">${escape(displayName)} ${statusBadge}</div>
+          <button class="avatar-button" data-act="profile" data-id="${a.id}" aria-label="Профиль: ${escape(displayName)}">${Avatars.html(a)}</button>
+          <div class="account-identity">
+            <div class="account-name">${escape(accountName(a))} ${statusBadge}</div>
             <div class="account-phone">${escape(a.phone || '—')}</div>
-            <div class="muted small">${escape(a.session_name || '')}</div>
+            <div class="muted small">${escape([a.username && '@' + a.username, a.session_name].filter(Boolean).join(' · '))}</div>
             ${restrictionNotice}
             ${timeoutChip}
           </div>
@@ -270,13 +434,13 @@ const Accounts = {
           <span>Комментариев</span><span>${comments}</span>
         </div>
         <div class="account-meta">
-          <span>Забанен в каналах</span><span>${banned}</span>
+          <span>Блокировки в каналах</span><span>${banned}</span>
         </div>
         <div class="account-meta">
-          <span>Вступлен в каналов</span><span>${joinedChannels}</span>
+          <span>Вступления в каналы</span><span>${joinedChannels}</span>
         </div>
         <div class="account-meta">
-          <span>Health</span><span>${escape(a.health_status || '—')}</span>
+          <span>Состояние</span><span>${escape(health[a.health_status] || a.health_status || '—')}</span>
         </div>
         <div class="account-proxy">
           <span class="muted">Режим</span>
@@ -301,9 +465,9 @@ const Accounts = {
             <button class="btn btn-danger btn-sm" data-act="delete"    data-id="${a.id}">Удалить</button>
           </div>
           <div class="action-row">
-            <button class="btn btn-info btn-sm" data-act="stats" data-id="${a.id}">📊 Стата</button>
-            <button class="btn btn-info btn-sm" data-act="channels" data-id="${a.id}">📥 Каналы (${joinedChannels})</button>
-            <button class="btn btn-warning btn-sm" data-act="rate-history" data-id="${a.id}">⏱️ Лимиты</button>
+            <button class="btn btn-info btn-sm" data-act="stats" data-id="${a.id}">Статистика</button>
+            <button class="btn btn-info btn-sm" data-act="channels" data-id="${a.id}">Каналы (${joinedChannels})</button>
+            <button class="btn btn-warning btn-sm" data-act="rate-history" data-id="${a.id}">Лимиты</button>
           </div>
         </div>
       </div>`;
@@ -507,7 +671,10 @@ const Accounts = {
     }
   },
 };
-document.getElementById('btn-refresh-accounts').addEventListener('click', () => Accounts.refresh());
+document.getElementById('btn-refresh-accounts').addEventListener('click', () => {
+  Accounts.refresh();
+  Dashboard.refresh();
+});
 
 // ============ PROFILE EDITING ============
 const Profile = {
@@ -520,6 +687,7 @@ const Profile = {
   async open(id, acc) {
     this.id = id;
     this.newAvatar = null;
+    document.getElementById('profile-avatar-input').value = '';
     this.form.classList.add('hidden');
     this.loading.classList.remove('hidden');
     this.loading.textContent = 'Загрузка профиля…';
@@ -533,6 +701,7 @@ const Profile = {
 
     try {
       const p = await API.get(`/accounts/${id}/profile`);
+      if (this.id !== id) return;
       this.form.first_name.value = p.first_name || '';
       this.form.last_name.value = p.last_name || '';
       this.form.username.value = p.username || '';
@@ -577,7 +746,11 @@ const Profile = {
     btn.textContent = 'Сохранение…';
     try {
       // ✅ Сохраняем данные в Telegram (профиль)
-      await API.put(`/accounts/${this.id}/profile`, payload);
+      const result = await API.put(`/accounts/${this.id}/profile`, payload);
+      if (this.newAvatar && result.results?.avatar?.startsWith('❌')) throw new Error(result.results.avatar);
+      Avatars.entries.delete(this.id);
+      Accounts._profileSyncAt = 0;
+      Accounts.refresh().then(() => Dashboard.refresh());
       
       // ✅ Сохраняем owned_channel в БД
       const ownedChannel = this.form.owned_channel.value.trim();
@@ -1201,77 +1374,77 @@ const Dashboard = {
   _lastAccounts: [],
   _bulkBusy: false,
 
-  async refresh() {
+  async refresh(automatic = false) {
     const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
 
     // Аккаунты + статусы воркеров
-    let accounts = [];
     try {
-      accounts = await API.get('/accounts');
-      Accounts.data = accounts;
-    } catch (e) { console.log('[v0] dashboard accounts error:', e.message); }
-
-    const running = accounts.filter(a => a.is_running).length;
-    setText('dash-accounts', accounts.length);
-    setText('dash-running', `${running}/${accounts.length}`);
-
-    // Здоровье системы
+      const accounts = await API.get('/accounts');
+      this._lastAccounts = Accounts.data = accounts;
+      updateBalance(accounts);
+      if (!automatic || !document.querySelector('.row-expand[aria-expanded="true"]')) this.renderAccounts(accounts);
+      showProfiles(accounts);
+    } catch (e) {
+      document.getElementById('dash-accounts-list').textContent = 'Ошибка: ' + e.message;
+    }
     try {
-      const h = await API.get('/health');
-      setText('dash-watcher', h.watcher_running ? 'активен' : 'остановлен');
-      setText('dash-pause', h.global_pause ? 'ВКЛ' : 'выкл');
-    } catch { /* ignore */ }
-
-    // Активность за 24ч
-    try {
-      const s = await API.get('/stats/24h');
-      setText('dash-comments-24h', (s.comments_24h ?? 0).toLocaleString('ru-RU'));
-      setText('dash-errors-today', (s.errors_today ?? 0).toLocaleString('ru-RU'));
-    } catch { /* ignore */ }
-
-    this._lastAccounts = accounts;
-    this.renderAccounts(accounts);
+      Activity.data = await API.get('/stats/24h');
+      setText('m-channels', Activity.data.total_channels ?? '—');
+      setText('dash-errors-today', (Activity.data.errors_today ?? 0).toLocaleString('ru-RU'));
+    } catch {
+      Activity.data = null;
+      setText('dash-errors-today', '—');
+    }
+    Activity.render();
     await Promise.allSettled([
       this.renderLogs(),
       this.renderComments(),
       this.renderErrors(),
     ]);
-    setText('dash-updated', 'обновлено ' + new Date().toLocaleTimeString('ru-RU'));
+    setText('dash-updated', 'Обновлено в ' + new Date().toLocaleTimeString('ru-RU'));
   },
 
   renderAccounts(accounts) {
     const box = document.getElementById('dash-accounts-list');
     if (!box) return;
     if (!accounts.length) {
-      box.innerHTML = `<div class="empty">Нет аккаунтов. Импортируйте .session-файл во вкладке «Аккаунты».</div>`;
+      box.innerHTML = '<div class="empty">Подключите первый аккаунт Telegram<br><button class="btn btn-primary">Добавить аккаунт</button></div>';
+      box.querySelector('button').onclick = () => document.getElementById('btn-add-account').click();
       return;
     }
     box.innerHTML = accounts.map(a => {
       const commentsBlocked = Boolean(a.comment_blocked || a.comment_status === 'restricted');
-      const status = ['banned', 'deactivated', 'frozen', 'spamblock'].includes(a.status)
-        ? a.status
-        : (commentsBlocked ? 'comments-blocked' : (a.is_running ? 'running' : (a.status || 'stopped')));
       const comments = (a.stats && a.stats.comments) || 0;
       const mode = a.work_mode_override || 'inherit';
       const joinMode = a.join_mode || 'normal';
       const joinRemaining = Math.max(0, Number(a.join_remaining_seconds || 0));
-      const stateText = commentsBlocked
-        ? 'Комментарии ограничены'
-        : (a.is_running ? 'Работает' : (a.status || 'Остановлен'));
+      const stateText = restricted(a) ? criticalStates[a.status] || 'Ограничен' : (a.is_running ? 'Работает' : 'Остановлен');
+      const detail = [a.username && '@' + a.username, a.phone].filter(Boolean).join(' · ');
       return `
         <div class="dash-acc-row">
-          <span class="account-status-dot ${escape(status)}" title="${escape(stateText)}"></span>
-          <div class="dash-acc-main">
-            <div class="dash-acc-phone">${escape(a.phone || '—')}</div>
-            <div class="muted small">${escape(stateText)} · ${comments} комм.</div>
+          <button class="dash-person" data-profile="${a.id}" title="${escape(detail)}">
+            ${Avatars.html(a)}
+            <span class="dash-acc-main">
+              <strong>${escape(accountName(a))}</strong>
+              <small>${escape(detail || a.session_name)}</small>
+            </span>
+          </button>
+          <span class="row-status ${restricted(a) ? 'limited' : a.is_running ? 'online' : ''}">${escape(stateText)}</span>
+          <span class="comment-count" title="Комментариев">${Number(comments).toLocaleString('ru-RU')} комм.</span>
+          <button class="btn btn-sm ${a.is_running ? 'btn-ghost' : 'btn-primary'}"
+                  data-dash-act="${a.is_running ? 'stop' : 'start'}" data-id="${a.id}">
+            ${a.is_running ? 'Стоп' : 'Старт'}
+          </button>
+          <button class="btn row-expand" aria-expanded="false" aria-label="Режимы: ${escape(accountName(a))}" title="Режимы и вступления">
+            <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="dash-acc-controls hidden">
             <div class="dash-join-countdown" data-join-remaining="${joinRemaining}">
               Вступления: <span>${joinRemaining > 0 ? Accounts.formatTime(joinRemaining) : 'готово к следующему'}</span>
             </div>
             ${commentsBlocked && a.spambot_checked_at
               ? `<div class="muted small">Проверено: ${escape(a.spambot_checked_at)}</div>`
               : ''}
-          </div>
-          <div class="dash-acc-controls">
             <select class="dash-mode-select" data-dash-mode data-previous="${mode}" data-id="${a.id}" aria-label="Режим аккаунта">
               <option value="inherit" ${mode === 'inherit' ? 'selected' : ''}>Общий режим</option>
               <option value="powerful" ${mode === 'powerful' ? 'selected' : ''}>powerful</option>
@@ -1284,13 +1457,18 @@ const Dashboard = {
               <option value="careful" ${joinMode === 'careful' ? 'selected' : ''}>Осторожный · 1–2 мин</option>
               <option value="normal" ${joinMode === 'normal' ? 'selected' : ''}>Обычный · 30–60 сек</option>
             </select>
-            <button class="btn btn-sm ${a.is_running ? 'btn-ghost' : 'btn-primary'}"
-                    data-dash-act="${a.is_running ? 'stop' : 'start'}" data-id="${a.id}">
-              ${a.is_running ? 'Стоп' : 'Старт'}
-            </button>
           </div>
         </div>`;
     }).join('');
+    box.querySelectorAll('[data-profile]').forEach(btn => {
+      btn.onclick = () => Accounts.action('profile', +btn.dataset.profile);
+    });
+    box.querySelectorAll('.row-expand').forEach(btn => {
+      btn.onclick = () => {
+        const hidden = btn.nextElementSibling.classList.toggle('hidden');
+        btn.setAttribute('aria-expanded', String(!hidden));
+      };
+    });
     box.querySelectorAll('[data-dash-act]').forEach(b => {
       b.addEventListener('click', async () => {
         const id = +b.dataset.id;
@@ -1465,7 +1643,7 @@ const Dashboard = {
     this.stopAuto();
     this._timer = setInterval(() => {
       const active = document.getElementById('tab-dashboard')?.classList.contains('active');
-      if (active) this.refresh();
+      if (active) this.refresh(true);
     }, 8000);
   },
   stopAuto() { if (this._timer) clearInterval(this._timer); this._timer = null; },
@@ -1519,16 +1697,17 @@ async function refreshStatus() {
     watcher.classList.toggle('ok', !!h.watcher_running);
     watcher.classList.toggle('bad', !h.watcher_running);
     watcher.querySelector('.status-label').textContent =
-      h.watcher_running ? 'watcher' : 'no watcher';
+      h.watcher_running ? 'Мониторинг включён' : 'Мониторинг выключен';
 
     const w = document.getElementById('status-workers');
     const running = h.workers_running ?? 0;
-    const total = h.workers_total ?? 0;
+    const total = h.accounts >= 0 ? h.accounts : (h.workers_total ?? 0);
     w.classList.toggle('ok', running > 0);
-    w.querySelector('.status-label').textContent = `${running}/${total} workers`;
+    w.querySelector('.status-label').textContent = `Запущено: ${running} из ${total}`;
 
     const pause = document.getElementById('global-pause-toggle');
     pause.checked = !!h.global_pause;
+    document.getElementById('m-pause').textContent = h.global_pause ? 'Включена' : 'Выключена';
     const dashPause = document.getElementById('btn-dashboard-pause');
     if (dashPause) dashPause.textContent = h.global_pause ? 'Снять паузу' : 'Пауза';
 
@@ -3001,16 +3180,14 @@ async function smartRateLimitCheck() {
 
 async function boot() {
   await Settings.load();
-  await Accounts.refresh();
-  await refreshStatus();
+  await Promise.allSettled([Accounts.refresh(), refreshStatus(), Dashboard.refresh()]);
   setInterval(refreshStatus, 5000);
   setInterval(updateTimeoutBadges, 1000); // ✅ обновление таймаутов
   setInterval(smartRateLimitCheck, 60000); // ✅ NEW: проверка rate limit каждые 60 сек
   setInterval(() => {
-    if (document.querySelector('.tab-pane.active').id === 'tab-accounts') Accounts.refresh();
+    if (document.querySelector('#tab-accounts.active') && !document.querySelector('#accounts-grid select:focus')) Accounts.refresh();
   }, 10000);
   Logs.startAuto();
-  Dashboard.refresh();
   Dashboard.startAuto();
   // ленивая загрузка каналов при первом переключении на вкладку
 }
